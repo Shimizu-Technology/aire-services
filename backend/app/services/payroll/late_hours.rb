@@ -26,6 +26,7 @@ module Payroll
 
     # Called only inside CockpitCommand's finalizer advisory/source-ledger locks.
     def create!(parameters)
+      PeriodOwnershipFence.require_period_writable!(period: period)
       target = parameters[:target_external_pay_period_id]
       unless target.is_a?(String) && target.match?(/\A[1-9]\d*\z/)
         raise CockpitCommand::InvalidCommandError, "target_external_pay_period_id must be a positive integer string"

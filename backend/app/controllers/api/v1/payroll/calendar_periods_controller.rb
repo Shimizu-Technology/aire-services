@@ -48,6 +48,9 @@ module Api
           message = e.respond_to?(:record) ? e.record.errors.full_messages.join(", ") : e.message
           record_rejection(message)
           render json: { error: message }, status: :unprocessable_entity
+        rescue ::Payroll::PeriodOwnershipFence::PeriodOwnedByNative => e
+          record_rejection(e.message)
+          render json: { error: e.message, code: e.code }.merge(e.details), status: e.status
         rescue ::Payroll::CalendarPeriodPublisher::ConflictError => e
           record_rejection(e.message)
           render json: { error: e.message }, status: :conflict

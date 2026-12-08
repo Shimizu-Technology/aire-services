@@ -3,6 +3,8 @@
 module Api
   module V1
     class PayrollCutoffsController < BaseController
+      include PeriodOwnershipFenceRescuable
+
       before_action :authenticate_user!, :require_staff!, only: [ :show, :acknowledge ]
       before_action :authenticate_kiosk!, only: [ :kiosk, :kiosk_acknowledge ]
       before_action -> { require_capability!(:manage_payroll) }, only: :change_lock_time

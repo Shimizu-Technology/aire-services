@@ -201,6 +201,11 @@ Rails.application.routes.draw do
             get :export
           end
         end
+        resource :payroll_period_ownership_fence, only: [ :show ], controller: "payroll_period_ownership_fences" do
+          get :inventory
+          post :activate
+          post :release
+        end
         resource :kiosk_session, only: [ :create ] do
           post :lock_all
         end

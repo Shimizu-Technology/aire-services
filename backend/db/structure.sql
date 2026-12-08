@@ -321,6 +321,66 @@ $$;
 
 
 --
+-- Name: protect_payroll_period_ownership_fence_events(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_payroll_period_ownership_fence_events() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION 'Period ownership fence events are append-only evidence'
+    USING ERRCODE = 'check_violation';
+END;
+$$;
+
+
+--
+-- Name: protect_payroll_period_ownership_fences(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_payroll_period_ownership_fences() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
+    RAISE EXCEPTION 'Period ownership fences are retained evidence and cannot be deleted'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF (NEW.id, NEW.source_key, NEW.created_at) IS DISTINCT FROM (OLD.id, OLD.source_key, OLD.created_at) THEN
+    RAISE EXCEPTION 'Period ownership fence identity is immutable'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF NEW.activation_generation <= OLD.activation_generation THEN
+    RAISE EXCEPTION 'Period ownership fence generation must strictly increase'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF NOT (
+    (OLD.state = 'fenced' AND NEW.state IN ('fenced', 'legacy_open')) OR
+    (OLD.state = 'legacy_open' AND NEW.state = 'fenced')
+  ) THEN
+    RAISE EXCEPTION 'Period ownership fence cannot move from % to %', OLD.state, NEW.state
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF OLD.state = 'fenced' AND NEW.native_effective_on IS DISTINCT FROM OLD.native_effective_on THEN
+    RAISE EXCEPTION 'The native effective date is immutable while the fence is active'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF OLD.state = 'fenced' AND NEW.source_connection_uuid IS DISTINCT FROM OLD.source_connection_uuid THEN
+    RAISE EXCEPTION 'The source connection identity is immutable while the fence is active'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: require_audited_manual_calendar_lock(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1683,6 +1743,115 @@ ALTER SEQUENCE public.payroll_payment_attestations_id_seq OWNED BY public.payrol
 
 
 --
+-- Name: payroll_period_ownership_fence_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payroll_period_ownership_fence_events (
+    id bigint NOT NULL,
+    fence_id bigint,
+    actor_user_id bigint NOT NULL,
+    event_type character varying NOT NULL,
+    outcome character varying NOT NULL,
+    refusal_code character varying,
+    from_state character varying NOT NULL,
+    to_state character varying NOT NULL,
+    source_connection_uuid character varying,
+    activation_generation integer NOT NULL,
+    native_effective_on date,
+    fence_nonce character varying,
+    request_id character varying NOT NULL,
+    proof_checksum character varying,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    in_flight_inventory jsonb DEFAULT '{}'::jsonb NOT NULL,
+    reason text NOT NULL,
+    created_at timestamp(6) without time zone NOT NULL,
+    CONSTRAINT payroll_pofe_checksum_check CHECK (((proof_checksum IS NULL) OR ((proof_checksum)::text ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT payroll_pofe_from_state_check CHECK (((from_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
+    CONSTRAINT payroll_pofe_generation_check CHECK ((activation_generation >= 0)),
+    CONSTRAINT payroll_pofe_outcome_check CHECK (((outcome)::text = ANY ((ARRAY['applied'::character varying, 'refused'::character varying])::text[]))),
+    CONSTRAINT payroll_pofe_reason_check CHECK (((char_length(btrim(reason)) >= 1) AND (char_length(btrim(reason)) <= 500))),
+    CONSTRAINT payroll_pofe_refusal_check CHECK ((((outcome)::text = 'refused'::text) = (refusal_code IS NOT NULL))),
+    CONSTRAINT payroll_pofe_request_check CHECK (((request_id)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
+    CONSTRAINT payroll_pofe_to_state_check CHECK (((to_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
+    CONSTRAINT payroll_pofe_type_check CHECK (((event_type)::text = ANY ((ARRAY['activation_applied'::character varying, 'activation_refused'::character varying, 'release_applied'::character varying, 'release_refused'::character varying, 'stale_generation_rejected'::character varying])::text[])))
+);
+
+
+--
+-- Name: payroll_period_ownership_fence_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.payroll_period_ownership_fence_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: payroll_period_ownership_fence_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.payroll_period_ownership_fence_events_id_seq OWNED BY public.payroll_period_ownership_fence_events.id;
+
+
+--
+-- Name: payroll_period_ownership_fences; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payroll_period_ownership_fences (
+    id bigint NOT NULL,
+    source_key character varying DEFAULT 'aire_services'::character varying NOT NULL,
+    source_connection_uuid character varying NOT NULL,
+    state character varying DEFAULT 'fenced'::character varying NOT NULL,
+    native_effective_on date NOT NULL,
+    activation_generation integer NOT NULL,
+    fence_nonce character varying NOT NULL,
+    fenced_at timestamp(6) without time zone,
+    accounted_at timestamp(6) without time zone,
+    proof_checksum character varying,
+    in_flight_accounting jsonb DEFAULT '{}'::jsonb NOT NULL,
+    released_at timestamp(6) without time zone,
+    release_checksum character varying,
+    updated_by_user_id bigint NOT NULL,
+    lock_version integer DEFAULT 0 NOT NULL,
+    created_at timestamp(6) without time zone NOT NULL,
+    updated_at timestamp(6) without time zone NOT NULL,
+    CONSTRAINT payroll_pof_connection_uuid_check CHECK (((source_connection_uuid)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
+    CONSTRAINT payroll_pof_effective_day_check CHECK ((EXTRACT(day FROM native_effective_on) = ANY (ARRAY[(1)::numeric, (16)::numeric]))),
+    CONSTRAINT payroll_pof_fenced_proof_check CHECK ((((state)::text <> 'fenced'::text) OR ((fenced_at IS NOT NULL) AND (accounted_at IS NOT NULL) AND (proof_checksum IS NOT NULL)))),
+    CONSTRAINT payroll_pof_generation_check CHECK ((activation_generation >= 1)),
+    CONSTRAINT payroll_pof_nonce_check CHECK (((fence_nonce)::text ~ '^[0-9a-f]{32,64}$'::text)),
+    CONSTRAINT payroll_pof_proof_checksum_check CHECK (((proof_checksum IS NULL) OR ((proof_checksum)::text ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT payroll_pof_release_checksum_check CHECK (((release_checksum IS NULL) OR ((release_checksum)::text ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT payroll_pof_released_proof_check CHECK ((((state)::text <> 'legacy_open'::text) OR ((released_at IS NOT NULL) AND (release_checksum IS NOT NULL)))),
+    CONSTRAINT payroll_pof_singleton_check CHECK ((id = 1)),
+    CONSTRAINT payroll_pof_source_key_check CHECK (((source_key)::text = 'aire_services'::text)),
+    CONSTRAINT payroll_pof_state_check CHECK (((state)::text = ANY ((ARRAY['legacy_open'::character varying, 'fenced'::character varying])::text[])))
+);
+
+
+--
+-- Name: payroll_period_ownership_fences_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.payroll_period_ownership_fences_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: payroll_period_ownership_fences_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.payroll_period_ownership_fences_id_seq OWNED BY public.payroll_period_ownership_fences.id;
+
+
+--
 -- Name: payroll_settlement_case_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2997,6 +3166,20 @@ ALTER TABLE ONLY public.payroll_payment_attestations ALTER COLUMN id SET DEFAULT
 
 
 --
+-- Name: payroll_period_ownership_fence_events id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fence_events ALTER COLUMN id SET DEFAULT nextval('public.payroll_period_ownership_fence_events_id_seq'::regclass);
+
+
+--
+-- Name: payroll_period_ownership_fences id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fences ALTER COLUMN id SET DEFAULT nextval('public.payroll_period_ownership_fences_id_seq'::regclass);
+
+
+--
 -- Name: payroll_settlement_case_events id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -3465,6 +3648,22 @@ ALTER TABLE ONLY public.payroll_payment_attestations
 
 
 --
+-- Name: payroll_period_ownership_fence_events payroll_period_ownership_fence_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fence_events
+    ADD CONSTRAINT payroll_period_ownership_fence_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: payroll_period_ownership_fences payroll_period_ownership_fences_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fences
+    ADD CONSTRAINT payroll_period_ownership_fences_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: payroll_settlement_case_events payroll_settlement_case_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3855,6 +4054,41 @@ CREATE INDEX idx_payroll_outbox_due ON public.payroll_outbox_events USING btree 
 --
 
 CREATE INDEX idx_payroll_outbox_period ON public.payroll_outbox_events USING btree (payroll_calendar_period_id);
+
+
+--
+-- Name: idx_payroll_pof_updated_by; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payroll_pof_updated_by ON public.payroll_period_ownership_fences USING btree (updated_by_user_id);
+
+
+--
+-- Name: idx_payroll_pofe_actor; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payroll_pofe_actor ON public.payroll_period_ownership_fence_events USING btree (actor_user_id);
+
+
+--
+-- Name: idx_payroll_pofe_created_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payroll_pofe_created_at ON public.payroll_period_ownership_fence_events USING btree (created_at);
+
+
+--
+-- Name: idx_payroll_pofe_fence_time; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payroll_pofe_fence_time ON public.payroll_period_ownership_fence_events USING btree (fence_id, created_at);
+
+
+--
+-- Name: idx_payroll_pofe_request; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_payroll_pofe_request ON public.payroll_period_ownership_fence_events USING btree (request_id);
 
 
 --
@@ -5503,6 +5737,34 @@ CREATE TRIGGER payroll_payment_attestation_history_prevent_truncate BEFORE TRUNC
 
 
 --
+-- Name: payroll_period_ownership_fence_events payroll_period_ownership_fence_events_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_period_ownership_fence_events_append_only BEFORE DELETE OR UPDATE ON public.payroll_period_ownership_fence_events FOR EACH ROW EXECUTE FUNCTION public.protect_payroll_period_ownership_fence_events();
+
+
+--
+-- Name: payroll_period_ownership_fence_events payroll_period_ownership_fence_events_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_period_ownership_fence_events_no_truncate BEFORE TRUNCATE ON public.payroll_period_ownership_fence_events FOR EACH STATEMENT EXECUTE FUNCTION public.protect_payroll_period_ownership_fence_events();
+
+
+--
+-- Name: payroll_period_ownership_fences payroll_period_ownership_fences_lifecycle; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_period_ownership_fences_lifecycle BEFORE DELETE OR UPDATE ON public.payroll_period_ownership_fences FOR EACH ROW EXECUTE FUNCTION public.protect_payroll_period_ownership_fences();
+
+
+--
+-- Name: payroll_period_ownership_fences payroll_period_ownership_fences_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_period_ownership_fences_no_truncate BEFORE TRUNCATE ON public.payroll_period_ownership_fences FOR EACH STATEMENT EXECUTE FUNCTION public.protect_payroll_period_ownership_fences();
+
+
+--
 -- Name: payroll_settlement_case_events payroll_settlement_case_events_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -5630,6 +5892,14 @@ ALTER TABLE ONLY public.payroll_payment_attestations
 
 ALTER TABLE ONLY public.user_approval_groups
     ADD CONSTRAINT fk_rails_29637a3180 FOREIGN KEY (user_id) REFERENCES public.users(id);
+
+
+--
+-- Name: payroll_period_ownership_fences fk_rails_2aecee049e; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fences
+    ADD CONSTRAINT fk_rails_2aecee049e FOREIGN KEY (updated_by_user_id) REFERENCES public.users(id) ON DELETE RESTRICT;
 
 
 --
@@ -5790,6 +6060,14 @@ ALTER TABLE ONLY public.user_time_categories
 
 ALTER TABLE ONLY public.payroll_payment_attestations
     ADD CONSTRAINT fk_rails_53d42b7a54 FOREIGN KEY (user_id) REFERENCES public.users(id);
+
+
+--
+-- Name: payroll_period_ownership_fence_events fk_rails_559bc4a30d; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fence_events
+    ADD CONSTRAINT fk_rails_559bc4a30d FOREIGN KEY (fence_id) REFERENCES public.payroll_period_ownership_fences(id) ON DELETE RESTRICT;
 
 
 --
@@ -6201,12 +6479,21 @@ ALTER TABLE ONLY public.payroll_settlement_cases
 
 
 --
+-- Name: payroll_period_ownership_fence_events fk_rails_fd88108fee; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_period_ownership_fence_events
+    ADD CONSTRAINT fk_rails_fd88108fee FOREIGN KEY (actor_user_id) REFERENCES public.users(id) ON DELETE RESTRICT;
+
+
+--
 -- PostgreSQL database dump complete
 --
 
 SET search_path TO "$user", public;
 
 INSERT INTO "schema_migrations" (version) VALUES
+('20261208100000'),
 ('20261115050100'),
 ('20261115040000'),
 ('20261115020100'),

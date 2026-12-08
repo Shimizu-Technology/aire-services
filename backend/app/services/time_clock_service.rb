@@ -34,6 +34,7 @@ class TimeClockService
           now = Time.current
           guam_now = now.in_time_zone(business_timezone)
           today = guam_now.to_date
+          Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: today)
           validate_clock_in_location!(user: user, location: location, admin_override_by: admin_override_by, clock_source: clock_source)
 
           schedule = Schedule.for_user(user.id).for_date(today).order(created_at: :desc).first
@@ -89,6 +90,9 @@ class TimeClockService
       parsed = corrected_end_time.present? ? parse_corrected_stop!(entry, corrected_end_time, now) : nil
       reject_short_segment!(entry, attempted_at: parsed || now)
       clock_write_transaction do
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
+          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
+        )
         guam_now = now.in_time_zone(business_timezone)
         effective_end = parsed || now
         # A correction can precede a recorded break, or fall inside one.
@@ -153,6 +157,9 @@ class TimeClockService
       raise ClockError, "You are already on a break" if entry.status == "on_break"
 
       clock_write_transaction do
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
+          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
+        )
         now = Time.current
         entry.time_entry_breaks.create!(start_time: now)
         entry.admin_override = true if admin_override_by.present?
@@ -177,6 +184,9 @@ class TimeClockService
       raise ClockError, "No active break found" unless active_break
 
       clock_write_transaction do
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
+          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
+        )
         active_break.close!
         entry.admin_override = true if admin_override_by.present?
         entry.update!(status: "clocked_in")
@@ -210,6 +220,9 @@ class TimeClockService
       new_entry = nil
 
       clock_write_transaction do
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
+          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date, today ]
+        )
         previous_time_category_id = entry.time_category_id
 
         if entry.status == "on_break"
@@ -367,6 +380,7 @@ class TimeClockService
       raise ClockError, "Choose a work category before approving this time entry" unless entry.time_category_id.present?
 
       with_entry_lock(entry, already_locked) do
+        Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: entry.work_date)
         raise ClockError, TimeEntry::ADMINISTRATOR_CORRECTION_NOTE if entry.needs_administrator_correction?
         raise ClockError, "Entry is not pending approval" unless entry.pending_approval?
 
@@ -398,6 +412,7 @@ class TimeClockService
       raise ClockError, "A denial reason is required" if note.to_s.strip.blank?
 
       entry.with_lock do
+        Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: entry.work_date)
         raise ClockError, "Entry is not pending approval" unless entry.pending_approval?
 
         close_overtime = entry.overtime_status == "pending"
@@ -438,6 +453,7 @@ class TimeClockService
       raise ClockError, "Choose a work category before approving this time entry" unless entry.time_category_id.present?
 
       with_entry_lock(entry, already_locked) do
+        Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: entry.work_date)
         raise ClockError, TimeEntry::ADMINISTRATOR_CORRECTION_NOTE if entry.needs_administrator_correction?
         if entry.allocation_contract_version.nil?
           Payroll::AffectedOvertimeReview.around(entry, force: true) { nil }
@@ -469,6 +485,7 @@ class TimeClockService
       raise ClockError, "An overtime denial reason is required" if note.to_s.strip.blank?
 
       entry.with_lock do
+        Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: entry.work_date)
         raise ClockError, "Entry does not have pending overtime" unless entry.overtime_status == "pending"
 
         entry.update!(
@@ -528,6 +545,8 @@ class TimeClockService
       stale.find_each do |entry|
         begin
           clock_write_transaction do
+            next if Payroll::PeriodOwnershipFence.work_date_fenced?(work_date: entry.work_date)
+
             if entry.status == "on_break"
               entry.active_break&.close!
             end

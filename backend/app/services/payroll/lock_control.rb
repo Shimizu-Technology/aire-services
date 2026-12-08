@@ -89,6 +89,7 @@ module Payroll
     # updated later by Cornerstone's publication, never by this call.
     def request!(user:, action:, reason:, publication_id:, request_id:, cutoff_at: nil)
       raise Error, "Owner or admin access required" unless user&.can_manage_payroll?
+      ActiveRecord::Base.transaction { PeriodOwnershipFence.require_period_writable!(period: period) }
       raise Error, "Choose lock now, change, or reset" unless ACTIONS.include?(action.to_s)
       raise Error, "This pay period changed. Refresh and try again." unless publication_id.to_s == period.publication_id
 
@@ -137,6 +138,7 @@ module Payroll
 
     def unavailable_reason
       return "Connected payroll is paused" unless ConnectedPayrollMode.enabled?
+      return "Native Cornerstone Payroll timekeeping owns this pay period" if PeriodOwnershipFence.period_fenced?(period: period, lock: nil)
       return "This period locks manually from Cornerstone Payroll" unless period.scheduled_lock_enforced?
       return "This period needs attention before its lock time can change" unless period.status == "scheduled"
       return "This period is already locking" if period.cutoff_at <= now
