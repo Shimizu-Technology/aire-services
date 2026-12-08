@@ -148,6 +148,7 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
         "undelivered_calendar_publications" => 0,
         "precreated_drafts" => 1
       )
+      expect(json["post_boundary_time_entries"]).to eq(0)
 
       # 3. POST activate
       activate_request_id = SecureRandom.uuid
@@ -219,8 +220,59 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
       # 8. GET shows recent events including activation, release, and stale refusal
       get "/api/v1/admin/payroll_period_ownership_fence", headers: auth_headers(owner)
       expect(response).to have_http_status(:ok)
+      expect(json["post_boundary_time_entries"]).to eq(0)
       expect(json["recent_events"].map { |e| e["event_type"] })
         .to include("activation_applied", "release_applied", "stale_generation_rejected")
+    end
+
+    it "surfaces post_boundary_time_entries on inventory and returns 409 post_boundary_time_exists or 422 generation errors over HTTP" do
+      category = create(:time_category)
+      post_entry = create(:time_entry, user: employee, time_category: category,
+                          work_date: effective_on,
+                          start_time: guam.local(2026, 12, 16, 8),
+                          end_time: guam.local(2026, 12, 16, 12),
+                          hours: 4, status: "completed", entry_method: "manual",
+                          approval_status: "approved", approved_by: admin, approved_at: now)
+
+      get "/api/v1/admin/payroll_period_ownership_fence/inventory",
+          params: { native_effective_on: effective_on.iso8601 },
+          headers: auth_headers(admin)
+      expect(response).to have_http_status(:ok)
+      expect(json["post_boundary_time_entries"]).to eq(1)
+      expect(json["in_flight"].keys).to match_array(Payroll::PeriodOwnershipFence::Proof::IN_FLIGHT_CATEGORIES)
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: {
+             request_id: SecureRandom.uuid,
+             reason: "Activate with finished post-boundary entry",
+             external_fence_request: fence_request
+           },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:conflict)
+      expect(json["code"]).to eq("post_boundary_time_exists")
+      expect(json["time_entry_ids"]).to eq([ post_entry.id ])
+
+      # Oversized int4 generation returns 422 (never 500)
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: {
+             request_id: SecureRandom.uuid,
+             reason: "Int4 overflow generation",
+             external_fence_request: fence_request("activation_generation" => 2_147_483_648)
+           },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(json["code"]).to eq("invalid_fence_request")
+
+      # Excessive generation jump returns 422
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: {
+             request_id: SecureRandom.uuid,
+             reason: "Excessive generation jump",
+             external_fence_request: fence_request("activation_generation" => 10)
+           },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(json["code"]).to eq("generation_jump_too_large")
     end
   end
 end

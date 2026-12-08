@@ -18,6 +18,7 @@ module Payroll
           configured: fence.present?,
           fence: fence ? serialize_fence(fence) : nil,
           inventory: fence ? Inventory.snapshot(native_effective_on: fence.native_effective_on, now: now) : nil,
+          post_boundary_time_entries: fence ? Inventory.post_boundary_time_entries_count(fence.native_effective_on) : nil,
           recent_events: events.map { |event| serialize_event(event) }
         }
       end
@@ -38,6 +39,7 @@ module Payroll
           source_key: SOURCE_KEY,
           native_effective_on: effective_on.iso8601,
           in_flight: counts,
+          post_boundary_time_entries: Inventory.post_boundary_time_entries_count(effective_on),
           boundary_spanning_periods: Inventory.boundary_spanning_periods(effective_on)
         }
       end

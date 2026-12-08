@@ -117,22 +117,79 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(entry["accounted"]).to be_a(Integer)
       end
 
-      # Independent Payroll-side verification algorithm (compact sorted-key JSON -> SHA256 hex -> HMAC-SHA256 of hex string)
-      unsigned = proof.except("checksum", "signature")
-      canonical = Payroll::CanonicalPayload.canonicalize(unsigned)
-      compact_json = JSON.generate(canonical)
-      expect(compact_json).not_to include(": ")
-      expected_checksum = Digest::SHA256.hexdigest(compact_json)
-      expected_signature = OpenSSL::HMAC.hexdigest("SHA256", shared_secret, expected_checksum)
-
-      expect(proof["checksum"]).to eq(expected_checksum)
-      expect(proof["signature"]).to eq(expected_signature)
       expect(proof["checksum"]).to match(/\A[0-9a-f]{64}\z/)
       expect(proof["signature"]).to match(/\A[0-9a-f]{64}\z/)
 
       # Stored event payload omits signature
       expect(result.event.payload).not_to have_key("signature")
-      expect(result.event.proof_checksum).to eq(expected_checksum)
+      expect(result.event.proof_checksum).to eq(proof["checksum"])
+    end
+
+    it "matches hardcoded cross-repo Payroll golden vectors for both activation proof and literal Payroll external_release fixture" do
+      golden_secret = "golden-cross-repo-fence-secret-v1-32bytes"
+      golden_env = { "PAYROLL_SHARED_SECRET" => golden_secret }
+      golden_uuid = "11111111-2222-3333-4444-555555555555"
+      golden_nonce = "0123456789abcdef0123456789abcdef"
+      golden_at = Time.utc(2026, 12, 10, 0, 0, 0)
+
+      # Precomputed with Cornerstone Payroll's TimeTracking::CanonicalPayload
+      # (not recomputed via Payroll::CanonicalPayload here).
+      expected_activation_checksum = "5037267ef88f7ff571ad36cbc182767038df7f81328f5c939e927d8e92a87240"
+      expected_activation_signature = "8fdc924e95743ab3f30f4f548ef15ff1da389a55b2912b8bdeee99f4cf1ab71b"
+
+      activation_result = transitions(at: golden_at, custom_env: golden_env).activate(
+        request_id: SecureRandom.uuid,
+        reason: "Golden cross-repo vector activation",
+        external_fence_request: {
+          "contract_version" => 1,
+          "direction" => "activate_native",
+          "source_key" => "aire_services",
+          "source_connection_uuid" => golden_uuid,
+          "native_effective_on" => "2026-12-16",
+          "activation_generation" => 1,
+          "fence_nonce" => golden_nonce,
+          "required_in_flight_categories" => Payroll::PeriodOwnershipFence::Proof::IN_FLIGHT_CATEGORIES,
+          "external_proof_required" => true
+        },
+        precreated_drafts: 2
+      )
+
+      expect(activation_result.verification["checksum"]).to eq(expected_activation_checksum)
+      expect(activation_result.verification["signature"]).to eq(expected_activation_signature)
+      expect(activation_result.fence.proof_checksum).to eq(expected_activation_checksum)
+
+      # Literal JSON fixture matching Cornerstone Payroll's ExternalProof.release_payload output verbatim.
+      literal_payroll_release_json = <<~JSON
+        {
+          "contract_version": 1,
+          "direction": "release_external",
+          "source_key": "aire_services",
+          "source_connection_uuid": "11111111-2222-3333-4444-555555555555",
+          "native_effective_on": "2026-12-16",
+          "activation_generation": 2,
+          "fence_nonce": "fedcba9876543210fedcba9876543210",
+          "native_writer_fenced": true,
+          "native_fenced_at": "2026-12-10T01:00:00Z",
+          "native_in_flight": {
+            "open_shifts": 0,
+            "unclosed_native_periods": 0,
+            "uncovered_native_shifts": 0
+          },
+          "released_at": "2026-12-10T01:05:00Z",
+          "checksum": "db2aed6f64bb497dc3edcbfd2818d2e3fc4f19782b25c1ec427271d77e2e11ec",
+          "signature": "21dc4cd4497459bee4611e7e7f2be11d2f56a4006cc67d48e4cf1b7e7ec0d156"
+        }
+      JSON
+
+      release_result = transitions(at: Time.utc(2026, 12, 10, 1, 6, 0), custom_env: golden_env).release(
+        request_id: SecureRandom.uuid,
+        reason: "Verify literal Payroll external_release fixture",
+        external_release: JSON.parse(literal_payroll_release_json)
+      )
+
+      expect(release_result.fence.state).to eq("legacy_open")
+      expect(release_result.fence.activation_generation).to eq(2)
+      expect(release_result.fence.release_checksum).to eq("db2aed6f64bb497dc3edcbfd2818d2e3fc4f19782b25c1ec427271d77e2e11ec")
     end
 
     it "refuses activation with 422 external_proof_unverifiable when shared secret is unconfigured" do
@@ -253,6 +310,69 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect(result.verification["in_flight"]["pending_finalizers"]).to eq("observed" => 1, "accounted" => 1)
       expect(result.verification["in_flight"]["in_flight_imports"]).to eq("observed" => 1, "accounted" => 1)
       expect(export.reload.state).to eq("stale")
+    end
+
+    it "refuses activation with 409 post_boundary_time_exists when finished entries exist on or after native_effective_on, while allowing pre-boundary entries" do
+      # Pre-boundary finished shift (effective_on - 1): allowed!
+      create(:time_entry, user: employee, time_category: category,
+             work_date: effective_on - 1.day,
+             start_time: guam.local(2026, 12, 15, 8),
+             end_time: guam.local(2026, 12, 15, 16),
+             hours: 8, status: "completed", entry_method: "manual",
+             approval_status: "approved", approved_by: admin, approved_at: now)
+
+      # Finished entries on native_effective_on and native_effective_on + 1: MUST block!
+      boundary_entry = create(:time_entry, user: employee, time_category: category,
+                              work_date: effective_on,
+                              start_time: guam.local(2026, 12, 16, 8),
+                              end_time: guam.local(2026, 12, 16, 12),
+                              hours: 4, status: "completed", entry_method: "clock",
+                              clock_in_at: guam.local(2026, 12, 16, 8),
+                              clock_out_at: guam.local(2026, 12, 16, 12),
+                              approval_status: "approved", approved_by: admin, approved_at: now)
+      future_entry = create(:time_entry, user: employee, time_category: category,
+                            work_date: effective_on + 1.day,
+                            start_time: guam.local(2026, 12, 17, 9),
+                            end_time: guam.local(2026, 12, 17, 17),
+                            hours: 8, status: "completed", entry_method: "manual",
+                            approval_status: "pending")
+
+      # Local inventory surfaces post_boundary_time_entries outside the 6-category v1 in_flight hash
+      inspection = Payroll::PeriodOwnershipFence::Presenter.inventory(native_effective_on: effective_on.iso8601, now: now)
+      expect(inspection[:in_flight].keys).to match_array(Payroll::PeriodOwnershipFence::Proof::IN_FLIGHT_CATEGORIES)
+      expect(inspection[:post_boundary_time_entries]).to eq(2)
+
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Attempt fence while finished post-boundary entries exist",
+          external_fence_request: fence_request,
+          account_for_in_flight: true
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("post_boundary_time_exists")
+        expect(error.status).to eq(:conflict)
+        expect(error.details[:post_boundary_time_entries]).to eq(2)
+        expect(error.details[:time_entry_ids]).to eq([ boundary_entry.id, future_entry.id ])
+      end
+
+      expect(PayrollPeriodOwnershipFence.count).to eq(0)
+      event = PayrollPeriodOwnershipFenceEvent.last
+      expect(event.event_type).to eq("activation_refused")
+      expect(event.refusal_code).to eq("post_boundary_time_exists")
+      expect(event.payload["time_entry_ids"]).to eq([ boundary_entry.id, future_entry.id ])
+
+      # Removing the post-boundary entries while keeping the pre-boundary entry succeeds cleanly!
+      boundary_entry.destroy!
+      future_entry.destroy!
+
+      result = transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Clean activation with only pre-boundary entries",
+        external_fence_request: fence_request
+      )
+      expect(result.fence.state).to eq("fenced")
+      expect(result.verification["in_flight"].keys).to match_array(Payroll::PeriodOwnershipFence::Proof::IN_FLIGHT_CATEGORIES)
     end
   end
 
@@ -383,6 +503,141 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect(PayrollPeriodOwnershipFence.find(1).activation_generation).to eq(3)
       expect(PayrollPeriodOwnershipFenceEvent.last.event_type).to eq("stale_generation_rejected")
     end
+
+    it "rejects activation_generation above PostgreSQL int4 max with 422 on both activate and release without RangeError" do
+      overflow_gen = Payroll::PeriodOwnershipFence::MAX_GENERATION + 1
+
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Oversized activation generation",
+          external_fence_request: fence_request("activation_generation" => overflow_gen)
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("invalid_fence_request")
+        expect(error.status).to eq(:unprocessable_entity)
+      end
+      expect(PayrollPeriodOwnershipFence.count).to eq(0)
+      expect(PayrollPeriodOwnershipFenceEvent.last.refusal_code).to eq("invalid_fence_request")
+
+      # Activate cleanly at gen 1, then send oversized generation on release
+      transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Clean gen 1 activation",
+        external_fence_request: fence_request("activation_generation" => 1)
+      )
+
+      expect do
+        transitions(at: now + 2.hours).release(
+          request_id: SecureRandom.uuid,
+          reason: "Oversized release generation",
+          external_release: signed_release({ "activation_generation" => overflow_gen })
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("external_release_invalid")
+        expect(error.status).to eq(:unprocessable_entity)
+      end
+      expect(PayrollPeriodOwnershipFence.find(1).state).to eq("fenced")
+      expect(PayrollPeriodOwnershipFenceEvent.last.refusal_code).to eq("external_release_invalid")
+    end
+
+    it "refuses absurd activation generation jumps (> last_applied + 5) with 422 while allowing legitimate abort/retry gaps like 0 -> 3" do
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Typo generation 10",
+          external_fence_request: fence_request("activation_generation" => 10)
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.status).to eq(:unprocessable_entity)
+        expect(error.details).to include(current_generation: 0, request_generation: 10, max_generation_jump: 5)
+      end
+      expect(PayrollPeriodOwnershipFence.count).to eq(0)
+      expect(PayrollPeriodOwnershipFenceEvent.last.refusal_code).to eq("generation_jump_too_large")
+
+      # Legitimate Payroll abort/retry gap 0 -> 3 succeeds cleanly
+      result = transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Activation after Payroll abort/retry",
+        external_fence_request: fence_request("activation_generation" => 3)
+      )
+      expect(result.fence.activation_generation).to eq(3)
+
+      # Jump of +6 from 3 -> 9 is refused
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Typo jump 3 -> 9",
+          external_fence_request: fence_request("activation_generation" => 9, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.status).to eq(:unprocessable_entity)
+      end
+    end
+
+    it "refuses reusing a stale_generation_rejected request_id across activate and release with 409 request_reused" do
+      transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Gen 1 activation",
+        external_fence_request: fence_request("activation_generation" => 1)
+      )
+
+      stale_activate_request_id = SecureRandom.uuid
+      expect do
+        transitions.activate(
+          request_id: stale_activate_request_id,
+          reason: "Stale activate gen 1",
+          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("stale_fence_generation") }
+
+      # Replaying on the SAME step (activate) replays the stale refusal
+      expect do
+        transitions.activate(
+          request_id: stale_activate_request_id,
+          reason: "Stale activate gen 1 replay",
+          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("stale_fence_generation")
+        expect(error.details[:replayed_refusal]).to be(true)
+      end
+
+      # Reusing that same request_id on release (even with matching generation 1) MUST return 409 request_reused!
+      expect do
+        transitions(at: now + 2.hours).release(
+          request_id: stale_activate_request_id,
+          reason: "Cross-step reuse on release",
+          external_release: signed_release({ "activation_generation" => 1 })
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("request_reused")
+        expect(error.status).to eq(:conflict)
+      end
+
+      # And reusing a stale release request_id on activate MUST also return 409 request_reused!
+      stale_release_request_id = SecureRandom.uuid
+      expect do
+        transitions(at: now + 2.hours).release(
+          request_id: stale_release_request_id,
+          reason: "Stale release gen 1",
+          external_release: signed_release({ "activation_generation" => 1 })
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("stale_fence_generation") }
+
+      expect do
+        transitions(at: now + 2.hours).activate(
+          request_id: stale_release_request_id,
+          reason: "Cross-step reuse on activate",
+          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("request_reused")
+        expect(error.status).to eq(:conflict)
+      end
+    end
   end
 
   describe "FOR SHARE / FOR UPDATE concurrency serialization" do
@@ -455,6 +710,31 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       writer.join
 
       expect(writer_result).to eq("period_owned_by_native_timekeeping")
+    end
+  end
+
+  describe "fail-closed locking outside a transaction" do
+    self.use_transactional_tests = false
+
+    it "fails closed by raising LockOutsideTransactionError when called with lock: :share or FOR SHARE outside a DB transaction" do
+      expect(ActiveRecord::Base.connection.transaction_open?).to be(false)
+
+      expect { described_class.fence_for(lock: :share) }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.fence_for(lock: "FOR SHARE") }
+        .to raise_error(ArgumentError)
+      expect { described_class.require_work_date_writable!(work_date: effective_on, lock: :share) }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.require_period_writable!(start_date: effective_on, end_date: effective_on + 14.days, lock: :share) }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.acquire_shared_lock! }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.acquire_exclusive_lock! }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+
+      # Read-only call sites passing lock: nil succeed cleanly outside a transaction
+      expect(described_class.fence_for(lock: nil)).to be_nil
+      expect(described_class.work_date_fenced?(work_date: effective_on, lock: nil)).to be(false)
     end
   end
 end

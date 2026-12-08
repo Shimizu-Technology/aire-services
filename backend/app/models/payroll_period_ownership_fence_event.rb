@@ -22,7 +22,8 @@ class PayrollPeriodOwnershipFenceEvent < ApplicationRecord
   validates :outcome, presence: true, inclusion: { in: OUTCOMES }
   validates :from_state, presence: true, inclusion: { in: STATES }
   validates :to_state, presence: true, inclusion: { in: STATES }
-  validates :activation_generation, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :activation_generation,
+            numericality: { only_integer: true, greater_than_or_equal_to: 0, less_than_or_equal_to: Payroll::PeriodOwnershipFence::MAX_GENERATION }
   validates :request_id, presence: true, uniqueness: true, format: { with: UUID_FORMAT }
   validates :proof_checksum, format: { with: CHECKSUM_FORMAT }, allow_nil: true
   validates :reason, presence: true

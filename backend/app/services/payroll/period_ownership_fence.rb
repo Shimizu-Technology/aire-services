@@ -23,6 +23,16 @@ module Payroll
     NATIVE_OWNED_CODE = "period_owned_by_native_timekeeping"
     OWNERSHIPS = %i[unconfigured legacy native boundary_overlap].freeze
     ADVISORY_LOCK_KEY = 638_318_289
+    MAX_GENERATION = 2_147_483_647
+    LOCK_MODES = {
+      "FOR SHARE" => "FOR SHARE",
+      :share => "FOR SHARE",
+      "FOR UPDATE" => "FOR UPDATE",
+      :update => "FOR UPDATE"
+    }.freeze
+
+    # Raised when a caller requests a fence row/advisory lock outside an open DB transaction.
+    class LockOutsideTransactionError < ArgumentError; end
 
     # Stable failure of an admin handshake step.
     class Error < StandardError
@@ -55,25 +65,44 @@ module Payroll
       ActiveModel::Type::Boolean.new.cast(env["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"]) == true
     end
 
-    def acquire_shared_lock!
-      return unless ActiveRecord::Base.connection.transaction_open?
+    def require_open_transaction!(lock_description)
+      return if ActiveRecord::Base.connection.transaction_open?
 
+      raise LockOutsideTransactionError,
+            "PeriodOwnershipFence #{lock_description} requires an open database transaction (pass lock: nil for read-only checks)."
+    end
+
+    def normalize_lock!(lock)
+      return nil if lock.nil? || lock == false
+
+      LOCK_MODES.fetch(lock) do
+        raise ArgumentError, "Unsupported PeriodOwnershipFence lock mode: #{lock.inspect}"
+      end
+    end
+
+    def acquire_shared_lock!
+      require_open_transaction!("shared lock")
       ActiveRecord::Base.connection.execute("SELECT pg_advisory_xact_lock_shared(#{ADVISORY_LOCK_KEY})")
     end
 
     def acquire_exclusive_lock!
+      require_open_transaction!("exclusive lock")
       ActiveRecord::Base.connection.execute("SELECT pg_advisory_xact_lock(#{ADVISORY_LOCK_KEY})")
     end
 
     def fence_for(lock: nil)
-      if lock == "FOR SHARE"
-        acquire_shared_lock!
-      elsif lock == "FOR UPDATE"
-        acquire_exclusive_lock!
+      sql_lock = normalize_lock!(lock)
+      if sql_lock
+        require_open_transaction!("lock #{sql_lock}")
+        if sql_lock == "FOR SHARE"
+          acquire_shared_lock!
+        elsif sql_lock == "FOR UPDATE"
+          acquire_exclusive_lock!
+        end
       end
 
       scope = PayrollPeriodOwnershipFence.where(id: PayrollPeriodOwnershipFence::SINGLETON_ID)
-      scope = scope.lock(lock) if lock && ActiveRecord::Base.connection.transaction_open?
+      scope = scope.lock(sql_lock) if sql_lock
       scope.first
     end
 

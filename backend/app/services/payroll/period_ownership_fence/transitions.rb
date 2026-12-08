@@ -10,6 +10,7 @@ module Payroll
     # an append-only PayrollPeriodOwnershipFenceEvent and an AuditLog entry.
     class Transitions
       UUID_FORMAT = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+      MAX_GENERATION_JUMP = 5
       STEP_EVENT_TYPES = {
         "activate" => %w[activation_applied activation_refused stale_generation_rejected],
         "release" => %w[release_applied release_refused stale_generation_rejected]
@@ -94,6 +95,7 @@ module Payroll
         if parsed.is_a?(Error)
           return record_refusal(
             fence: fence,
+            step: "activate",
             event_type: "activation_refused",
             error: parsed,
             request_id: request_id,
@@ -111,7 +113,35 @@ module Payroll
           )
           return record_refusal(
             fence: fence,
+            step: "activate",
             event_type: "stale_generation_rejected",
+            error: error,
+            request_id: request_id,
+            reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
+            payload: parsed.except(:native_effective_on).merge("native_effective_on" => parsed[:native_effective_on].iso8601)
+          )
+        end
+
+        last_applied_generation = fence ? fence.activation_generation : 0
+        if parsed[:activation_generation] > last_applied_generation + MAX_GENERATION_JUMP
+          error = Error.new(
+            "generation_jump_too_large",
+            "activation_generation cannot jump more than #{MAX_GENERATION_JUMP} above the last applied generation (#{last_applied_generation}).",
+            status: :unprocessable_entity,
+            details: {
+              current_generation: last_applied_generation,
+              request_generation: parsed[:activation_generation],
+              max_generation_jump: MAX_GENERATION_JUMP
+            }
+          )
+          return record_refusal(
+            fence: fence,
+            step: "activate",
+            event_type: "activation_refused",
             error: error,
             request_id: request_id,
             reason: reason,
@@ -135,7 +165,7 @@ module Payroll
               }
             )
             return record_refusal(
-              fence: fence, event_type: "activation_refused", error: error,
+              fence: fence, step: "activate", event_type: "activation_refused", error: error,
               request_id: request_id, reason: reason,
               activation_generation: parsed[:activation_generation],
               native_effective_on: parsed[:native_effective_on],
@@ -150,7 +180,7 @@ module Payroll
               status: :conflict
             )
             return record_refusal(
-              fence: fence, event_type: "activation_refused", error: error,
+              fence: fence, step: "activate", event_type: "activation_refused", error: error,
               request_id: request_id, reason: reason,
               activation_generation: parsed[:activation_generation],
               native_effective_on: parsed[:native_effective_on],
@@ -165,7 +195,7 @@ module Payroll
           Proof.resolve_shared_secret!(env: env)
         rescue Error => e
           return record_refusal(
-            fence: fence, event_type: "activation_refused", error: e,
+            fence: fence, step: "activate", event_type: "activation_refused", error: e,
             request_id: request_id, reason: reason,
             activation_generation: parsed[:activation_generation],
             native_effective_on: parsed[:native_effective_on],
@@ -177,7 +207,7 @@ module Payroll
         date_error = validate_effective_date(parsed[:native_effective_on])
         if date_error
           return record_refusal(
-            fence: fence, event_type: "activation_refused", error: date_error,
+            fence: fence, step: "activate", event_type: "activation_refused", error: date_error,
             request_id: request_id, reason: reason,
             activation_generation: parsed[:activation_generation],
             native_effective_on: parsed[:native_effective_on],
@@ -203,12 +233,42 @@ module Payroll
             }
           )
           return record_refusal(
-            fence: fence, event_type: "activation_refused", error: error,
+            fence: fence, step: "activate", event_type: "activation_refused", error: error,
             request_id: request_id, reason: reason,
             activation_generation: parsed[:activation_generation],
             native_effective_on: parsed[:native_effective_on],
             source_connection_uuid: parsed[:source_connection_uuid],
             fence_nonce: parsed[:fence_nonce],
+            in_flight_inventory: in_flight_accounting
+          )
+        end
+
+        # Local guard: refuse fencing if ANY time entry (finished, pending, approved,
+        # denied, or open) already exists on or after native_effective_on so hours
+        # cannot be orphaned between AIRE and Cornerstone Payroll.
+        post_boundary_count = Inventory.post_boundary_time_entries_count(parsed[:native_effective_on])
+        if post_boundary_count.positive?
+          sample_ids = Inventory.post_boundary_time_entry_ids(parsed[:native_effective_on])
+          error = Error.new(
+            "post_boundary_time_exists",
+            "AIRE already has #{post_boundary_count} time #{post_boundary_count == 1 ? 'entry' : 'entries'} on or after #{parsed[:native_effective_on].iso8601}. Resolve them or choose a later boundary before fencing.",
+            status: :conflict,
+            details: {
+              post_boundary_time_entries: post_boundary_count,
+              time_entry_ids: sample_ids
+            }
+          )
+          return record_refusal(
+            fence: fence, step: "activate", event_type: "activation_refused", error: error,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
+            payload: {
+              "post_boundary_time_entries" => post_boundary_count,
+              "time_entry_ids" => sample_ids
+            },
             in_flight_inventory: in_flight_accounting
           )
         end
@@ -242,6 +302,7 @@ module Payroll
 
         event = record_event!(
           fence: candidate_fence,
+          step: "activate",
           event_type: "activation_applied",
           outcome: "applied",
           refusal_code: nil,
@@ -269,7 +330,7 @@ module Payroll
             status: :conflict
           )
           return record_refusal(
-            fence: nil, event_type: "release_refused", error: error,
+            fence: nil, step: "release", event_type: "release_refused", error: error,
             request_id: request_id, reason: reason,
             payload: sanitized_hash(raw_release)
           )
@@ -280,13 +341,16 @@ module Payroll
         rescue Error => e
           event_type = e.code == "stale_fence_generation" ? "stale_generation_rejected" : "release_refused"
           raw_hash = sanitized_hash(raw_release)
+          raw_generation = raw_hash["activation_generation"]
+          safe_generation = raw_generation.is_a?(Integer) && raw_generation.between?(0, MAX_GENERATION) ? raw_generation : fence.activation_generation
           return record_refusal(
             fence: fence,
+            step: "release",
             event_type: event_type,
             error: e,
             request_id: request_id,
             reason: reason,
-            activation_generation: raw_hash["activation_generation"].is_a?(Integer) && raw_hash["activation_generation"] >= 0 ? raw_hash["activation_generation"] : fence.activation_generation,
+            activation_generation: safe_generation,
             native_effective_on: fence.native_effective_on,
             source_connection_uuid: fence.source_connection_uuid,
             fence_nonce: raw_hash["fence_nonce"].to_s.presence,
@@ -302,7 +366,7 @@ module Payroll
             details: { state: fence.state, activation_generation: fence.activation_generation }
           )
           return record_refusal(
-            fence: fence, event_type: "release_refused", error: error,
+            fence: fence, step: "release", event_type: "release_refused", error: error,
             request_id: request_id, reason: reason,
             activation_generation: verified[:activation_generation],
             native_effective_on: fence.native_effective_on,
@@ -324,6 +388,7 @@ module Payroll
 
         event = record_event!(
           fence: fence,
+          step: "release",
           event_type: "release_applied",
           outcome: "applied",
           refusal_code: nil,
@@ -363,8 +428,8 @@ module Payroll
         end
 
         generation = req["activation_generation"]
-        unless generation.is_a?(Integer) && generation >= 1
-          return Error.new("invalid_fence_request", "activation_generation must be a positive integer.")
+        unless generation.is_a?(Integer) && generation.between?(1, MAX_GENERATION)
+          return Error.new("invalid_fence_request", "activation_generation must be an integer between 1 and #{MAX_GENERATION}.")
         end
 
         nonce = req["fence_nonce"].to_s.strip.downcase
@@ -456,7 +521,7 @@ module Payroll
         existing = PayrollPeriodOwnershipFenceEvent.find_by(request_id: request_id)
         return nil unless existing
 
-        unless STEP_EVENT_TYPES.fetch(step).include?(existing.event_type)
+        unless STEP_EVENT_TYPES.fetch(step).include?(existing.event_type) && recorded_step_for(existing) == step
           return Error.new(
             "request_reused",
             "That request_id was already used for another fence operation.",
@@ -478,8 +543,8 @@ module Payroll
         if existing.outcome == "refused"
           status = %w[
             stale_fence_generation boundary_overlaps_pay_period external_in_flight_unaccounted
-            effective_date_immutable_while_fenced source_connection_mismatch fence_not_configured
-            fence_not_active
+            post_boundary_time_exists effective_date_immutable_while_fenced source_connection_mismatch
+            fence_not_configured fence_not_active
           ].include?(existing.refusal_code) ? :conflict : :unprocessable_entity
           return Error.new(
             existing.refusal_code,
@@ -495,31 +560,55 @@ module Payroll
         Result.new(fence: fence, event: existing, replayed: true, verification: verification)
       end
 
-      def record_refusal(fence:, event_type:, error:, request_id:, reason:, activation_generation: nil,
+      def recorded_step_for(event)
+        explicit_step = event.payload.is_a?(Hash) ? event.payload["step"].presence : nil
+        return explicit_step if explicit_step
+
+        case event.event_type
+        when "activation_applied", "activation_refused"
+          "activate"
+        when "release_applied", "release_refused"
+          "release"
+        else
+          case event.payload.is_a?(Hash) ? event.payload["direction"] : nil
+          when Proof::ACTIVATE_DIRECTION then "activate"
+          when Proof::RELEASE_DIRECTION then "release"
+          end
+        end
+      end
+
+      def record_refusal(fence:, step:, event_type:, error:, request_id:, reason:, activation_generation: nil,
                          native_effective_on: nil, source_connection_uuid: nil, fence_nonce: nil,
                          payload: {}, in_flight_inventory: {})
         state = fence ? fence.state : "unconfigured"
+        safe_generation = if activation_generation.is_a?(Integer) && activation_generation.between?(0, MAX_GENERATION)
+          activation_generation
+        else
+          fence&.activation_generation || 0
+        end
+        refusal_payload = (payload.is_a?(Hash) ? payload.deep_stringify_keys : {}).merge("step" => step)
         record_event!(
           fence: fence,
+          step: step,
           event_type: event_type,
           outcome: "refused",
           refusal_code: error.code,
           from_state: state,
           to_state: state,
           source_connection_uuid: source_connection_uuid || fence&.source_connection_uuid,
-          activation_generation: activation_generation || fence&.activation_generation || 0,
+          activation_generation: safe_generation,
           native_effective_on: native_effective_on || fence&.native_effective_on,
           fence_nonce: fence_nonce,
           request_id: request_id,
           proof_checksum: nil,
-          payload: payload,
+          payload: refusal_payload,
           in_flight_inventory: in_flight_inventory,
           reason: reason
         )
         error
       end
 
-      def record_event!(fence:, event_type:, outcome:, refusal_code:, from_state:, to_state:,
+      def record_event!(fence:, step:, event_type:, outcome:, refusal_code:, from_state:, to_state:,
                         source_connection_uuid:, activation_generation:, native_effective_on:,
                         fence_nonce:, request_id:, proof_checksum:, payload:, in_flight_inventory:, reason:)
         event = PayrollPeriodOwnershipFenceEvent.create!(
@@ -550,6 +639,7 @@ module Payroll
           auditable: event,
           subject_name: "Period ownership fence#{native_effective_on ? " from #{native_effective_on.iso8601}" : ""}",
           metadata: {
+            step: step,
             event_type: event_type,
             outcome: outcome,
             refusal_code: refusal_code,
@@ -582,7 +672,9 @@ module Payroll
 
       def parse_non_negative_int!(value, name)
         return 0 if value.nil? || value == ""
-        raise Error.new("invalid_fence_request", "#{name} must be a non-negative integer.") unless value.is_a?(Integer) && value >= 0
+        unless value.is_a?(Integer) && value.between?(0, MAX_GENERATION)
+          raise Error.new("invalid_fence_request", "#{name} must be an integer between 0 and #{MAX_GENERATION}.")
+        end
 
         value
       end

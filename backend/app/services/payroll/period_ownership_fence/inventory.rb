@@ -5,6 +5,8 @@ module Payroll
     # Audits every AIRE in-flight category on or after `native_effective_on`,
     # plus any calendar period or regular batch that spans the boundary date.
     module Inventory
+      POST_BOUNDARY_SAMPLE_LIMIT = 25
+
       module_function
 
       def snapshot(native_effective_on:, precreated_drafts: 0, now: Time.current)
@@ -34,6 +36,24 @@ module Payroll
 
       def open_shifts_count(effective_on)
         TimeEntry.clocked_in.where("work_date >= ?", effective_on).count
+      end
+
+      # Any AIRE time entry (finished, pending, approved, denied, or open) on or
+      # after native_effective_on. Checked locally before fencing so completed
+      # shifts or future manual entries can never be orphaned between AIRE and Payroll.
+      def post_boundary_time_entries_scope(effective_on)
+        TimeEntry.where("work_date >= ?", effective_on.to_date)
+      end
+
+      def post_boundary_time_entries_count(effective_on)
+        post_boundary_time_entries_scope(effective_on).count
+      end
+
+      def post_boundary_time_entry_ids(effective_on, limit: POST_BOUNDARY_SAMPLE_LIMIT)
+        post_boundary_time_entries_scope(effective_on)
+          .order(:work_date, :id)
+          .limit(limit)
+          .pluck(:id)
       end
 
       def pending_finalizers_count(effective_on)

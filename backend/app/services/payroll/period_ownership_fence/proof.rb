@@ -147,8 +147,11 @@ module Payroll
 
       def validate_release_generation!(release, fence)
         generation = release["activation_generation"]
-        unless generation.is_a?(Integer) && generation >= 1
-          raise Error.new("external_release_invalid", "The external release needs an integer activation_generation.")
+        unless generation.is_a?(Integer) && generation.between?(1, MAX_GENERATION)
+          raise Error.new(
+            "external_release_invalid",
+            "The external release needs an integer activation_generation between 1 and #{MAX_GENERATION}."
+          )
         end
         return if generation > fence.activation_generation
 

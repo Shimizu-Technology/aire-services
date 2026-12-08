@@ -148,19 +148,21 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
 
   describe "manual time entries, edits, deletes, and approvals" do
     it "refuses post-boundary create/move/edit/delete/approve while keeping pre-boundary shifts fully writable" do
-      # Create a pre-boundary shift and a post-boundary shift before fencing
+      # Create a pre-boundary shift before fencing, activate cleanly, then seed a post-boundary shift
+      # directly to verify defense-in-depth writer guards on edit/approve/delete.
       pre_entry = create(:time_entry, user: employee, time_category: category,
                          work_date: Date.new(2026, 12, 15),
                          start_time: guam.local(2026, 12, 15, 8),
                          end_time: guam.local(2026, 12, 15, 16),
                          hours: 8, status: "completed", entry_method: "manual", approval_status: "pending")
+
+      activate_fence!
+
       post_entry = create(:time_entry, user: employee, time_category: category,
                           work_date: Date.new(2026, 12, 16),
                           start_time: guam.local(2026, 12, 16, 8),
                           end_time: guam.local(2026, 12, 16, 16),
                           hours: 8, status: "completed", entry_method: "manual", approval_status: "pending")
-
-      activate_fence!
 
       # Post-boundary manual create -> 409
       post "/api/v1/time_entries",
