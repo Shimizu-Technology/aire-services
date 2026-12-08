@@ -11,6 +11,14 @@ module Payroll
     class Transitions
       UUID_FORMAT = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
       MAX_GENERATION_JUMP = 5
+      EXCLUDED_JUMP_BASELINE_REFUSAL_CODES = %w[
+        generation_jump_too_large
+        invalid_fence_request
+        invalid_effective_date
+        source_connection_mismatch
+        effective_date_immutable_while_fenced
+        stale_fence_generation
+      ].freeze
       STEP_EVENT_TYPES = {
         "activate" => %w[activation_applied activation_refused stale_generation_rejected],
         "release" => %w[release_applied release_refused stale_generation_rejected]
@@ -126,14 +134,19 @@ module Payroll
           )
         end
 
-        last_applied_generation = fence ? fence.activation_generation : 0
-        if parsed[:activation_generation] > last_applied_generation + MAX_GENERATION_JUMP
+        current_generation = fence ? fence.activation_generation : 0
+        baseline_generation = generation_jump_baseline(
+          fence: fence,
+          source_connection_uuid: parsed[:source_connection_uuid]
+        )
+        if parsed[:activation_generation] > baseline_generation + MAX_GENERATION_JUMP
           error = Error.new(
             "generation_jump_too_large",
-            "activation_generation cannot jump more than #{MAX_GENERATION_JUMP} above the last applied generation (#{last_applied_generation}).",
+            "activation_generation cannot jump more than #{MAX_GENERATION_JUMP} above the generation baseline (#{baseline_generation}).",
             status: :unprocessable_entity,
             details: {
-              current_generation: last_applied_generation,
+              current_generation: current_generation,
+              baseline_generation: baseline_generation,
               request_generation: parsed[:activation_generation],
               max_generation_jump: MAX_GENERATION_JUMP
             }
@@ -654,6 +667,21 @@ module Payroll
           }.compact
         )
         event
+      end
+
+      def generation_jump_baseline(fence:, source_connection_uuid:)
+        scope_connection_uuid = fence&.fenced? ? fence.source_connection_uuid : source_connection_uuid
+        base_scope = PayrollPeriodOwnershipFenceEvent.where(
+          event_type: %w[activation_applied activation_refused],
+          source_connection_uuid: scope_connection_uuid
+        )
+        prior_activate_generation = base_scope
+          .where(refusal_code: nil)
+          .or(base_scope.where.not(refusal_code: EXCLUDED_JUMP_BASELINE_REFUSAL_CODES))
+          .maximum(:activation_generation)
+          .to_i
+
+        [ fence&.activation_generation || 0, prior_activate_generation ].max
       end
 
       def validate_request_id!(raw)

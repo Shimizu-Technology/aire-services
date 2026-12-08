@@ -551,10 +551,28 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
         expect(error.code).to eq("generation_jump_too_large")
         expect(error.status).to eq(:unprocessable_entity)
-        expect(error.details).to include(current_generation: 0, request_generation: 10, max_generation_jump: 5)
+        expect(error.details).to include(
+          current_generation: 0,
+          baseline_generation: 0,
+          request_generation: 10,
+          max_generation_jump: 5
+        )
       end
       expect(PayrollPeriodOwnershipFence.count).to eq(0)
       expect(PayrollPeriodOwnershipFenceEvent.last.refusal_code).to eq("generation_jump_too_large")
+
+      # Typo refusal at 10 MUST NOT advance the baseline, so 12 is still refused
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Follow-up jump 12 after rejected typo 10",
+          external_fence_request: fence_request("activation_generation" => 12, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.status).to eq(:unprocessable_entity)
+        expect(error.details).to include(current_generation: 0, baseline_generation: 0, request_generation: 12)
+      end
 
       # Legitimate Payroll abort/retry gap 0 -> 3 succeeds cleanly
       result = transitions.activate(
@@ -574,7 +592,129 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
         expect(error.code).to eq("generation_jump_too_large")
         expect(error.status).to eq(:unprocessable_entity)
+        expect(error.details).to include(current_generation: 3, baseline_generation: 3, request_generation: 9)
       end
+    end
+
+    it "advances the +5 baseline across repeated refused activations (1 -> 3 -> 5 -> 7 -> 9) without a fence row while ignoring typo and invalid refusals" do
+      # Typo jump 0 -> 10 is refused and does not advance the baseline (12 still fails)
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Initial typo jump 10",
+          external_fence_request: fence_request("activation_generation" => 10)
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.details).to include(current_generation: 0, baseline_generation: 0, request_generation: 10)
+      end
+
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Subsequent jump 12 after typo 10",
+          external_fence_request: fence_request("activation_generation" => 12, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.details).to include(current_generation: 0, baseline_generation: 0, request_generation: 12)
+      end
+
+      # Post-boundary time entry causes repeated operational refusals at generations 1, 3, 5, 7 with no fence row
+      blocking_entry = create(:time_entry, user: employee, time_category: category,
+                              work_date: effective_on,
+                              start_time: guam.local(2026, 12, 16, 8),
+                              end_time: guam.local(2026, 12, 16, 12),
+                              hours: 4, status: "completed", entry_method: "manual",
+                              approval_status: "approved", approved_by: admin, approved_at: now)
+
+      [ 1, 3, 5, 7 ].each do |gen|
+        expect do
+          transitions.activate(
+            request_id: SecureRandom.uuid,
+            reason: "Refused activation attempt at gen #{gen}",
+            external_fence_request: fence_request("activation_generation" => gen, "fence_nonce" => SecureRandom.hex(16))
+          )
+        end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+          expect(error.code).to eq("post_boundary_time_exists")
+          expect(error.status).to eq(:conflict)
+        end
+        expect(PayrollPeriodOwnershipFence.count).to eq(0)
+      end
+
+      # Invalid effective date at gen 11 does NOT advance baseline past 7
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Invalid date at gen 11",
+          external_fence_request: fence_request(
+            "activation_generation" => 11,
+            "native_effective_on" => "2026-12-17",
+            "fence_nonce" => SecureRandom.hex(16)
+          )
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("invalid_effective_date") }
+
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Jump to 13 after invalid date at 11",
+          external_fence_request: fence_request("activation_generation" => 13, "fence_nonce" => SecureRandom.hex(16))
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.details).to include(current_generation: 0, baseline_generation: 7, request_generation: 13)
+      end
+
+      # A different source_connection_uuid cannot reuse this connection's baseline
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid,
+          reason: "Unrelated connection tries gen 7",
+          external_fence_request: fence_request(
+            "source_connection_uuid" => SecureRandom.uuid,
+            "activation_generation" => 7,
+            "fence_nonce" => SecureRandom.hex(16)
+          )
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.details).to include(current_generation: 0, baseline_generation: 0, request_generation: 7)
+      end
+
+      # Clear the blocking entry and succeed cleanly at generation 9
+      blocking_entry.destroy!
+
+      result = transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Clean activation at gen 9 after clearing post-boundary entry",
+        external_fence_request: fence_request("activation_generation" => 9, "fence_nonce" => SecureRandom.hex(16))
+      )
+      expect(result.fence.state).to eq("fenced")
+      expect(result.fence.activation_generation).to eq(9)
+    end
+
+    it "still allows generation 1 to succeed immediately after a rejected 0 -> 10 -> 12 typo sequence" do
+      [ 10, 12 ].each do |gen|
+        expect do
+          transitions.activate(
+            request_id: SecureRandom.uuid,
+            reason: "Rejected typo jump #{gen}",
+            external_fence_request: fence_request("activation_generation" => gen, "fence_nonce" => SecureRandom.hex(16))
+          )
+        end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+          expect(error.code).to eq("generation_jump_too_large")
+          expect(error.details).to include(current_generation: 0, baseline_generation: 0, request_generation: gen)
+        end
+      end
+
+      result = transitions.activate(
+        request_id: SecureRandom.uuid,
+        reason: "Valid gen 1 activation after rejected typos",
+        external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+      )
+      expect(result.fence.state).to eq("fenced")
+      expect(result.fence.activation_generation).to eq(1)
     end
 
     it "refuses reusing a stale_generation_rejected request_id across activate and release with 409 request_reused" do
@@ -722,7 +862,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect { described_class.fence_for(lock: :share) }
         .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
       expect { described_class.fence_for(lock: "FOR SHARE") }
-        .to raise_error(ArgumentError)
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
       expect { described_class.require_work_date_writable!(work_date: effective_on, lock: :share) }
         .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
       expect { described_class.require_period_writable!(start_date: effective_on, end_date: effective_on + 14.days, lock: :share) }
