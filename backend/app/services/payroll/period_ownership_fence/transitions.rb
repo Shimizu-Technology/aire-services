@@ -1,0 +1,598 @@
+# frozen_string_literal: true
+
+module Payroll
+  module PeriodOwnershipFence
+    # Serialized state transitions for the AIRE-side dated period ownership fence.
+    #
+    # Every step acquires the exclusive fence advisory lock plus the singleton
+    # fence row FOR UPDATE so concurrent writers wait and observe the committed
+    # state. Every applied transition, refusal, and stale-generation retry writes
+    # an append-only PayrollPeriodOwnershipFenceEvent and an AuditLog entry.
+    class Transitions
+      UUID_FORMAT = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+      STEP_EVENT_TYPES = {
+        "activate" => %w[activation_applied activation_refused stale_generation_rejected],
+        "release" => %w[release_applied release_refused stale_generation_rejected]
+      }.freeze
+      ACCOUNTABLE_BY_FENCE = %w[
+        pending_finalizers
+        in_flight_imports
+        undelivered_calendar_publications
+      ].freeze
+      MUST_BE_ZERO = %w[open_shifts in_flight_batches].freeze
+
+      Result = Data.define(:fence, :event, :replayed, :verification)
+
+      def initialize(actor:, now: Time.current, env: ENV)
+        @actor = actor
+        @now = now
+        @env = env
+      end
+
+      def activate(request_id:, reason:, external_fence_request:, account_for_in_flight: false, precreated_drafts: 0)
+        normalized_request_id = validate_request_id!(request_id)
+        normalized_reason = validate_reason!(reason)
+        parsed_drafts = parse_non_negative_int!(precreated_drafts, "precreated_drafts")
+        account_flag = ActiveModel::Type::Boolean.new.cast(account_for_in_flight) == true
+
+        outcome = nil
+        ActiveRecord::Base.transaction do
+          fence = PeriodOwnershipFence.fence_for(lock: "FOR UPDATE")
+          replay = find_replay(normalized_request_id, "activate", fence, incoming: sanitized_hash(external_fence_request))
+          if replay
+            outcome = replay
+            next
+          end
+
+          outcome = apply_activation(
+            fence: fence,
+            request_id: normalized_request_id,
+            reason: normalized_reason,
+            raw_request: external_fence_request,
+            account_for_in_flight: account_flag,
+            precreated_drafts: parsed_drafts
+          )
+        end
+
+        raise outcome if outcome.is_a?(Error)
+
+        outcome
+      end
+
+      def release(request_id:, reason:, external_release:)
+        normalized_request_id = validate_request_id!(request_id)
+        normalized_reason = validate_reason!(reason)
+
+        outcome = nil
+        ActiveRecord::Base.transaction do
+          fence = PeriodOwnershipFence.fence_for(lock: "FOR UPDATE")
+          replay = find_replay(normalized_request_id, "release", fence, incoming: sanitized_hash(external_release))
+          if replay
+            outcome = replay
+            next
+          end
+
+          outcome = apply_release(
+            fence: fence,
+            request_id: normalized_request_id,
+            reason: normalized_reason,
+            raw_release: external_release
+          )
+        end
+
+        raise outcome if outcome.is_a?(Error)
+
+        outcome
+      end
+
+      private
+
+      attr_reader :actor, :now, :env
+
+      def apply_activation(fence:, request_id:, reason:, raw_request:, account_for_in_flight:, precreated_drafts:)
+        parsed = parse_activation_request(raw_request)
+        if parsed.is_a?(Error)
+          return record_refusal(
+            fence: fence,
+            event_type: "activation_refused",
+            error: parsed,
+            request_id: request_id,
+            reason: reason,
+            payload: sanitized_hash(raw_request)
+          )
+        end
+
+        if fence && parsed[:activation_generation] <= fence.activation_generation
+          error = Error.new(
+            "stale_fence_generation",
+            "This activation request belongs to an earlier or already-applied generation.",
+            status: :conflict,
+            details: { current_generation: fence.activation_generation, request_generation: parsed[:activation_generation] }
+          )
+          return record_refusal(
+            fence: fence,
+            event_type: "stale_generation_rejected",
+            error: error,
+            request_id: request_id,
+            reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
+            payload: parsed.except(:native_effective_on).merge("native_effective_on" => parsed[:native_effective_on].iso8601)
+          )
+        end
+
+        if fence&.fenced?
+          if parsed[:native_effective_on] != fence.native_effective_on
+            error = Error.new(
+              "effective_date_immutable_while_fenced",
+              "The native effective date cannot change while AIRE is fenced. Apply a verified release first.",
+              status: :conflict,
+              details: {
+                current_native_effective_on: fence.native_effective_on.iso8601,
+                requested_native_effective_on: parsed[:native_effective_on].iso8601
+              }
+            )
+            return record_refusal(
+              fence: fence, event_type: "activation_refused", error: error,
+              request_id: request_id, reason: reason,
+              activation_generation: parsed[:activation_generation],
+              native_effective_on: parsed[:native_effective_on],
+              source_connection_uuid: parsed[:source_connection_uuid],
+              fence_nonce: parsed[:fence_nonce]
+            )
+          end
+          if parsed[:source_connection_uuid] != fence.source_connection_uuid
+            error = Error.new(
+              "source_connection_mismatch",
+              "The source_connection_uuid does not match AIRE's active fence.",
+              status: :conflict
+            )
+            return record_refusal(
+              fence: fence, event_type: "activation_refused", error: error,
+              request_id: request_id, reason: reason,
+              activation_generation: parsed[:activation_generation],
+              native_effective_on: parsed[:native_effective_on],
+              source_connection_uuid: parsed[:source_connection_uuid],
+              fence_nonce: parsed[:fence_nonce]
+            )
+          end
+        end
+
+        # Verify shared secret is configured before writing or mutating state.
+        begin
+          Proof.resolve_shared_secret!(env: env)
+        rescue Error => e
+          return record_refusal(
+            fence: fence, event_type: "activation_refused", error: e,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce]
+          )
+        end
+
+        date_error = validate_effective_date(parsed[:native_effective_on])
+        if date_error
+          return record_refusal(
+            fence: fence, event_type: "activation_refused", error: date_error,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce]
+          )
+        end
+
+        observed = Inventory.snapshot(
+          native_effective_on: parsed[:native_effective_on],
+          precreated_drafts: precreated_drafts,
+          now: now
+        )
+        in_flight_accounting, unaccounted = evaluate_in_flight(observed, account_for_in_flight: account_for_in_flight)
+        if unaccounted.any?
+          error = Error.new(
+            "external_in_flight_unaccounted",
+            "AIRE has unaccounted in-flight work on or after #{parsed[:native_effective_on].iso8601}.",
+            status: :conflict,
+            details: {
+              unaccounted_categories: unaccounted,
+              in_flight: in_flight_accounting
+            }
+          )
+          return record_refusal(
+            fence: fence, event_type: "activation_refused", error: error,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
+            in_flight_inventory: in_flight_accounting
+          )
+        end
+
+        # Durably invalidate active post-boundary summary exports when accounting for them.
+        if account_for_in_flight && observed["in_flight_imports"].positive?
+          invalidate_post_boundary_exports!(parsed[:native_effective_on], reason)
+        end
+
+        fenced_at = now.utc
+        accounted_at = now.utc
+        from_state = fence ? fence.state : "unconfigured"
+
+        # Compute proof checksum deterministically before saving so DB check constraints pass on INSERT/UPDATE.
+        candidate_fence = fence || PayrollPeriodOwnershipFence.new(id: PayrollPeriodOwnershipFence::SINGLETON_ID)
+        candidate_fence.assign_attributes(
+          source_key: SOURCE_KEY,
+          source_connection_uuid: parsed[:source_connection_uuid],
+          state: "fenced",
+          native_effective_on: parsed[:native_effective_on],
+          activation_generation: parsed[:activation_generation],
+          fence_nonce: parsed[:fence_nonce],
+          fenced_at: fenced_at,
+          accounted_at: accounted_at,
+          in_flight_accounting: in_flight_accounting,
+          updated_by_user: actor
+        )
+        verification = Proof.build_activation_verification(fence: candidate_fence, env: env)
+        candidate_fence.proof_checksum = verification.fetch("checksum")
+        candidate_fence.save!
+
+        event = record_event!(
+          fence: candidate_fence,
+          event_type: "activation_applied",
+          outcome: "applied",
+          refusal_code: nil,
+          from_state: from_state,
+          to_state: candidate_fence.state,
+          source_connection_uuid: candidate_fence.source_connection_uuid,
+          activation_generation: candidate_fence.activation_generation,
+          native_effective_on: candidate_fence.native_effective_on,
+          fence_nonce: candidate_fence.fence_nonce,
+          request_id: request_id,
+          proof_checksum: verification.fetch("checksum"),
+          payload: verification.except("signature"),
+          in_flight_inventory: in_flight_accounting,
+          reason: reason
+        )
+
+        Result.new(fence: candidate_fence, event: event, replayed: false, verification: verification)
+      end
+
+      def apply_release(fence:, request_id:, reason:, raw_release:)
+        unless fence
+          error = Error.new(
+            "fence_not_configured",
+            "No period ownership fence is configured on this AIRE installation.",
+            status: :conflict
+          )
+          return record_refusal(
+            fence: nil, event_type: "release_refused", error: error,
+            request_id: request_id, reason: reason,
+            payload: sanitized_hash(raw_release)
+          )
+        end
+
+        verified = begin
+          Proof.verify_release!(raw_release, fence: fence, now: now, env: env)
+        rescue Error => e
+          event_type = e.code == "stale_fence_generation" ? "stale_generation_rejected" : "release_refused"
+          raw_hash = sanitized_hash(raw_release)
+          return record_refusal(
+            fence: fence,
+            event_type: event_type,
+            error: e,
+            request_id: request_id,
+            reason: reason,
+            activation_generation: raw_hash["activation_generation"].is_a?(Integer) && raw_hash["activation_generation"] >= 0 ? raw_hash["activation_generation"] : fence.activation_generation,
+            native_effective_on: fence.native_effective_on,
+            source_connection_uuid: fence.source_connection_uuid,
+            fence_nonce: raw_hash["fence_nonce"].to_s.presence,
+            payload: raw_hash
+          )
+        end
+
+        unless fence.fenced?
+          error = Error.new(
+            "fence_not_active",
+            "The period ownership fence is already open for legacy AIRE writes.",
+            status: :conflict,
+            details: { state: fence.state, activation_generation: fence.activation_generation }
+          )
+          return record_refusal(
+            fence: fence, event_type: "release_refused", error: error,
+            request_id: request_id, reason: reason,
+            activation_generation: verified[:activation_generation],
+            native_effective_on: fence.native_effective_on,
+            source_connection_uuid: fence.source_connection_uuid,
+            fence_nonce: verified[:fence_nonce],
+            payload: verified[:release]
+          )
+        end
+
+        from_state = fence.state
+        fence.update!(
+          state: "legacy_open",
+          activation_generation: verified[:activation_generation],
+          fence_nonce: verified[:fence_nonce],
+          released_at: verified[:released_at].utc,
+          release_checksum: verified[:checksum],
+          updated_by_user: actor
+        )
+
+        event = record_event!(
+          fence: fence,
+          event_type: "release_applied",
+          outcome: "applied",
+          refusal_code: nil,
+          from_state: from_state,
+          to_state: fence.state,
+          source_connection_uuid: fence.source_connection_uuid,
+          activation_generation: fence.activation_generation,
+          native_effective_on: fence.native_effective_on,
+          fence_nonce: fence.fence_nonce,
+          request_id: request_id,
+          proof_checksum: verified[:checksum],
+          payload: verified[:release],
+          in_flight_inventory: {},
+          reason: reason
+        )
+
+        Result.new(fence: fence, event: event, replayed: false, verification: nil)
+      end
+
+      def parse_activation_request(raw)
+        hash = raw.respond_to?(:to_unsafe_h) ? raw.to_unsafe_h : raw
+        unless hash.is_a?(Hash)
+          return Error.new("invalid_fence_request", "Send Cornerstone Payroll's external_fence_request object.")
+        end
+
+        req = hash.deep_stringify_keys
+        unless req["contract_version"] == CONTRACT_VERSION && req["direction"] == Proof::ACTIVATE_DIRECTION
+          return Error.new("invalid_fence_request", "The fence request must be contract_version #{CONTRACT_VERSION} with direction activate_native.")
+        end
+        unless req["source_key"] == SOURCE_KEY
+          return Error.new("invalid_fence_request", "The fence request must target source_key #{SOURCE_KEY}.")
+        end
+
+        connection_uuid = req["source_connection_uuid"].to_s.strip.downcase
+        unless connection_uuid.match?(UUID_FORMAT)
+          return Error.new("invalid_fence_request", "source_connection_uuid must be a valid UUID.")
+        end
+
+        generation = req["activation_generation"]
+        unless generation.is_a?(Integer) && generation >= 1
+          return Error.new("invalid_fence_request", "activation_generation must be a positive integer.")
+        end
+
+        nonce = req["fence_nonce"].to_s.strip.downcase
+        unless nonce.match?(Proof::NONCE_FORMAT)
+          return Error.new("invalid_fence_request", "fence_nonce must be a 32 to 64 character lowercase hex string.")
+        end
+
+        effective_raw = req["native_effective_on"].to_s
+        unless effective_raw.match?(/\A\d{4}-\d{2}-\d{2}\z/)
+          return Error.new("invalid_effective_date", "native_effective_on must use YYYY-MM-DD.")
+        end
+        effective_on = Date.iso8601(effective_raw)
+
+        if req.key?("required_in_flight_categories")
+          categories = Array(req["required_in_flight_categories"]).map(&:to_s)
+          missing = Proof::IN_FLIGHT_CATEGORIES - categories
+          if missing.any?
+            return Error.new("invalid_fence_request", "required_in_flight_categories is missing: #{missing.join(', ')}.")
+          end
+        end
+
+        {
+          contract_version: CONTRACT_VERSION,
+          direction: Proof::ACTIVATE_DIRECTION,
+          source_key: SOURCE_KEY,
+          source_connection_uuid: connection_uuid,
+          native_effective_on: effective_on,
+          activation_generation: generation,
+          fence_nonce: nonce
+        }
+      rescue Date::Error
+        Error.new("invalid_effective_date", "native_effective_on must be a valid calendar date.")
+      end
+
+      def validate_effective_date(effective_on)
+        today = now.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+        if effective_on < today
+          return Error.new("invalid_effective_date", "Choose today or a later Guam date for native_effective_on.")
+        end
+        unless PayrollPeriodOwnershipFence::SEMIMONTHLY_DAYS.include?(effective_on.day)
+          return Error.new(
+            "invalid_effective_date",
+            "native_effective_on must be the 1st or 16th of a month for aire_services."
+          )
+        end
+
+        spanning = Inventory.boundary_spanning_periods(effective_on)
+        return if spanning[:calendar_period_ids].empty? && spanning[:payroll_batch_ids].empty?
+
+        Error.new(
+          "boundary_overlaps_pay_period",
+          "An existing AIRE pay period or batch spans #{effective_on.iso8601}. Choose a clean period boundary.",
+          status: :conflict,
+          details: spanning
+        )
+      end
+
+      def evaluate_in_flight(observed, account_for_in_flight:)
+        unaccounted = []
+        accounting = Proof::IN_FLIGHT_CATEGORIES.each_with_object({}) do |category, result|
+          count = observed.fetch(category, 0).to_i
+          accounted = if count.zero?
+            0
+          elsif category == "precreated_drafts"
+            # Precreated Payroll drafts are pinned by the AIRE fence: AIRE cannot claim them.
+            count
+          elsif ACCOUNTABLE_BY_FENCE.include?(category) && account_for_in_flight
+            count
+          else
+            0
+          end
+          unaccounted << category unless accounted == count
+          result[category] = { "observed" => count, "accounted" => accounted }
+        end
+        [ accounting, unaccounted ]
+      end
+
+      def invalidate_post_boundary_exports!(effective_on, reason)
+        Inventory.active_summary_exports_scope(effective_on).find_each do |export|
+          export.update!(
+            state: "stale",
+            stale_at: now,
+            stale_reason: "Period ownership fenced from #{effective_on.iso8601} by #{actor.full_name}: #{reason}"
+          )
+        end
+      end
+
+      def find_replay(request_id, step, fence, incoming: {})
+        existing = PayrollPeriodOwnershipFenceEvent.find_by(request_id: request_id)
+        return nil unless existing
+
+        unless STEP_EVENT_TYPES.fetch(step).include?(existing.event_type)
+          return Error.new(
+            "request_reused",
+            "That request_id was already used for another fence operation.",
+            status: :conflict
+          )
+        end
+
+        incoming_gen = incoming["activation_generation"]
+        incoming_date = incoming["native_effective_on"]
+        if (incoming_gen.is_a?(Integer) && existing.activation_generation != incoming_gen) ||
+           (incoming_date.present? && existing.native_effective_on.present? && existing.native_effective_on.iso8601 != incoming_date.to_s)
+          return Error.new(
+            "request_reused",
+            "That request_id was already used with different fence parameters.",
+            status: :conflict
+          )
+        end
+
+        if existing.outcome == "refused"
+          status = %w[
+            stale_fence_generation boundary_overlaps_pay_period external_in_flight_unaccounted
+            effective_date_immutable_while_fenced source_connection_mismatch fence_not_configured
+            fence_not_active
+          ].include?(existing.refusal_code) ? :conflict : :unprocessable_entity
+          return Error.new(
+            existing.refusal_code,
+            "This request_id was previously refused (#{existing.refusal_code}).",
+            status: status,
+            details: { replayed_refusal: true, event_id: existing.id }
+          )
+        end
+
+        verification = if step == "activate" && fence&.fenced? && fence.activation_generation == existing.activation_generation
+          Proof.build_activation_verification(fence: fence, env: env)
+        end
+        Result.new(fence: fence, event: existing, replayed: true, verification: verification)
+      end
+
+      def record_refusal(fence:, event_type:, error:, request_id:, reason:, activation_generation: nil,
+                         native_effective_on: nil, source_connection_uuid: nil, fence_nonce: nil,
+                         payload: {}, in_flight_inventory: {})
+        state = fence ? fence.state : "unconfigured"
+        record_event!(
+          fence: fence,
+          event_type: event_type,
+          outcome: "refused",
+          refusal_code: error.code,
+          from_state: state,
+          to_state: state,
+          source_connection_uuid: source_connection_uuid || fence&.source_connection_uuid,
+          activation_generation: activation_generation || fence&.activation_generation || 0,
+          native_effective_on: native_effective_on || fence&.native_effective_on,
+          fence_nonce: fence_nonce,
+          request_id: request_id,
+          proof_checksum: nil,
+          payload: payload,
+          in_flight_inventory: in_flight_inventory,
+          reason: reason
+        )
+        error
+      end
+
+      def record_event!(fence:, event_type:, outcome:, refusal_code:, from_state:, to_state:,
+                        source_connection_uuid:, activation_generation:, native_effective_on:,
+                        fence_nonce:, request_id:, proof_checksum:, payload:, in_flight_inventory:, reason:)
+        event = PayrollPeriodOwnershipFenceEvent.create!(
+          fence: fence,
+          actor_user: actor,
+          event_type: event_type,
+          outcome: outcome,
+          refusal_code: refusal_code,
+          from_state: from_state,
+          to_state: to_state,
+          source_connection_uuid: source_connection_uuid,
+          activation_generation: activation_generation,
+          native_effective_on: native_effective_on,
+          fence_nonce: fence_nonce,
+          request_id: request_id,
+          proof_checksum: proof_checksum,
+          payload: payload || {},
+          in_flight_inventory: in_flight_inventory || {},
+          reason: reason,
+          created_at: now
+        )
+        AuditLog.record!(
+          action: "payroll_period_ownership_fence.#{event_type}",
+          actor: actor,
+          source: "admin",
+          event_category: "payroll",
+          outcome: outcome == "applied" ? "succeeded" : "denied",
+          auditable: event,
+          subject_name: "Period ownership fence#{native_effective_on ? " from #{native_effective_on.iso8601}" : ""}",
+          metadata: {
+            event_type: event_type,
+            outcome: outcome,
+            refusal_code: refusal_code,
+            from_state: from_state,
+            to_state: to_state,
+            source_connection_uuid: source_connection_uuid,
+            activation_generation: activation_generation,
+            native_effective_on: native_effective_on&.iso8601,
+            proof_checksum: proof_checksum,
+            request_id: request_id,
+            reason: reason
+          }.compact
+        )
+        event
+      end
+
+      def validate_request_id!(raw)
+        value = raw.to_s.strip.downcase
+        return value if value.match?(UUID_FORMAT)
+
+        raise Error.new("invalid_request_id", "request_id must be a valid UUID.")
+      end
+
+      def validate_reason!(raw)
+        value = raw.to_s.strip
+        return value if value.length.between?(1, 500)
+
+        raise Error.new("invalid_reason", "reason must be between 1 and 500 characters.")
+      end
+
+      def parse_non_negative_int!(value, name)
+        return 0 if value.nil? || value == ""
+        raise Error.new("invalid_fence_request", "#{name} must be a non-negative integer.") unless value.is_a?(Integer) && value >= 0
+
+        value
+      end
+
+      def sanitized_hash(raw)
+        hash = raw.respond_to?(:to_unsafe_h) ? raw.to_unsafe_h : raw
+        return {} unless hash.is_a?(Hash)
+
+        hash.deep_stringify_keys.except("signature")
+      end
+    end
+  end
+end

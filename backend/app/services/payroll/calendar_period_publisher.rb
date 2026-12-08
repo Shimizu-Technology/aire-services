@@ -31,11 +31,16 @@ module Payroll
         replay = PayrollCalendarPeriodRevision.find_by(publication_id: attributes.fetch(:publication_id))
         next replay_result(replay) if replay
 
+        PeriodOwnershipFence.require_period_writable!(
+          start_date: attributes.fetch(:start_date),
+          end_date: attributes.fetch(:end_date)
+        )
         validate_explicit_manual_rollout!
         validate_cutoff_override!
         validate_publishable_time!
 
         period = PayrollCalendarPeriod.find_by(external_pay_period_id: attributes.fetch(:external_pay_period_id))
+        PeriodOwnershipFence.require_period_writable!(period: period) if period
         created = period.nil?
         if period
           revise!(period)

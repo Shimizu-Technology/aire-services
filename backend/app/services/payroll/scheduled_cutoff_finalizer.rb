@@ -43,6 +43,8 @@ module Payroll
       self.class.reconcile_settlement_cases_safely if reconcile_settlement_cases
       batch = finalize_transaction!
       { period_id: period_id, status: batch ? "finalized" : "skipped", payroll_batch_id: batch&.public_id }
+    rescue PeriodOwnershipFence::PeriodOwnedByNative => e
+      { period_id: period_id, status: "fenced", code: e.code, error: e.message }
     rescue StandardError => e
       record_failure!(e)
       { period_id: period_id, status: "failed", error: e.message }
@@ -59,6 +61,7 @@ module Payroll
         return period.payroll_batch if period.status == "finalized"
         return nil unless eligible_mode?(period)
         return nil unless due?(period)
+        PeriodOwnershipFence.require_period_writable!(period: period)
 
         batch = BatchFinalizer.new(
           start_date: period.start_date,

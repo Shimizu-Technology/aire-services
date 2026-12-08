@@ -4,6 +4,8 @@ module Api
   module V1
     module Admin
       class PayrollBatchesController < BaseController
+        include PeriodOwnershipFenceRescuable
+
         before_action -> { require_capability!(:manage_payroll) }
         before_action :require_connected_payroll!, only: :create
         before_action :find_batch, only: %i[show export]
@@ -47,15 +49,22 @@ module Api
             .includes(:payroll_batch).order(:start_date, :id).to_a
           rollout = PayrollLockRollout.find_by(id: 1) if periods.any?
           legacy_blocked = ::Payroll::LegacyPaidHistoryGuard.blocked?
+          fence_blocked = ::Payroll::PeriodOwnershipFence.period_fenced?(
+            start_date: result.fetch(:start_date),
+            end_date: result.fetch(:end_date),
+            lock: nil
+          )
           render json: result.fetch(:payload).merge(
             preview: true,
             connected_payroll: ConnectedPayrollMode.capability,
-            can_finalize: ConnectedPayrollMode.enabled? && periods.empty? && !legacy_blocked && result.dig(:issues, :missing_category_count).zero?,
+            can_finalize: ConnectedPayrollMode.enabled? && periods.empty? && !legacy_blocked && !fence_blocked && result.dig(:issues, :missing_category_count).zero?,
             published_calendar_periods: periods.map { |period| period.as_contract_json(rollout: rollout, next_scheduled_cutoff_at: nil).slice(
               :external_pay_period_id, :start_date, :end_date, :cutoff_at, :status, :payroll_batch_id
             ) },
             finalization_blocked_reason: if !ConnectedPayrollMode.enabled?
               ConnectedPayrollMode::MESSAGE
+                                         elsif fence_blocked
+              "Native Cornerstone Payroll timekeeping owns this pay period, so AIRE cannot finalize it."
                                          elsif periods.any?
               "This range overlaps a published payroll calendar. Use its Lock action in Cornerstone Payroll or view its finalized batch."
                                          elsif legacy_blocked
@@ -92,6 +101,11 @@ module Api
         end
 
         def export
+          ::Payroll::PeriodOwnershipFence.require_period_writable!(
+            start_date: @payroll_batch.start_date,
+            end_date: @payroll_batch.end_date,
+            lock: nil
+          )
           csv = Reports::PayrollBatchCsv.render(@payroll_batch)
           AuditLog.record!(
             action: "payroll_batch.exported",

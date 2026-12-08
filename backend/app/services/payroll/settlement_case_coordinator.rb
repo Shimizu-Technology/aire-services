@@ -87,6 +87,7 @@ module Payroll
 
       def route_open_cases_to_period!(period)
         return unless routable_regular_period?(period)
+        return if PeriodOwnershipFence.period_fenced?(period: period, lock: "FOR SHARE")
 
         PayrollSettlementCase
           .where(status: "open", destination_kind: "unassigned", origin_reason: AUTO_ROUTE_REASONS)

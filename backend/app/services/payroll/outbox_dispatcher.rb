@@ -48,6 +48,7 @@ module Payroll
         PayrollOutboxEvent.transaction do
           event = PayrollOutboxEvent.lock.find(event_id)
           return unless event.delivery_status.in?(%w[pending failed])
+          return if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
           return if event.next_delivery_attempt_at.present? && event.next_delivery_attempt_at > now
           return if event.delivery_enqueued_until.present? && event.delivery_enqueued_until > now
 
@@ -98,6 +99,9 @@ module Payroll
       PayrollOutboxEvent.transaction do
         event = PayrollOutboxEvent.lock.find(event_id)
         return { event_id: event.event_id, status: "delivered" } if event.delivery_status == "delivered"
+        if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
+          return { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
+        end
         return { event_id: event.event_id, status: "skipped" } unless due?(event)
 
         event.update!(
