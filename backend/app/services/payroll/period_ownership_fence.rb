@@ -61,8 +61,18 @@ module Payroll
 
     module_function
 
+    # Only the documented value opts in. Rails' boolean cast treats any unrecognized
+    # string (for example "disabled") as true, which would open the dark gate.
     def enabled?(env: ENV)
-      ActiveModel::Type::Boolean.new.cast(env["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"]) == true
+      env["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"].to_s.strip.downcase == "true"
+    end
+
+    # One bound for every precreated_drafts input (activation body and inventory query).
+    def validate_draft_count!(value, name = "precreated_drafts")
+      return 0 if value.nil? || value == ""
+      return value if value.is_a?(Integer) && value.between?(0, MAX_GENERATION)
+
+      raise Error.new("invalid_fence_request", "#{name} must be an integer between 0 and #{MAX_GENERATION}.")
     end
 
     def require_open_transaction!(lock_description)
@@ -130,7 +140,15 @@ module Payroll
       end
     end
 
+    # Validates a requested lock mode and its transaction before a caller may
+    # return early for missing dates, so the guarantee holds for every input.
+    def validate_lock_request!(lock)
+      sql_lock = normalize_lock!(lock)
+      require_open_transaction!("lock #{sql_lock}") if sql_lock
+    end
+
     def work_date_fenced?(work_date:, lock: "FOR SHARE")
+      validate_lock_request!(lock)
       return false if work_date.blank?
 
       fence = fence_for(lock: lock)
@@ -140,6 +158,7 @@ module Payroll
     end
 
     def period_fenced?(start_date: nil, end_date: nil, period: nil, lock: "FOR SHARE")
+      validate_lock_request!(lock)
       fence = fence_for(lock: lock)
       return false unless fence&.enforcing?
 
@@ -151,6 +170,7 @@ module Payroll
     end
 
     def require_work_dates_writable!(work_dates:, lock: "FOR SHARE")
+      validate_lock_request!(lock)
       dates = Array(work_dates).compact.map(&:to_date).uniq
       return if dates.empty?
 
@@ -177,6 +197,7 @@ module Payroll
         start_date = period.start_date
         end_date = period.end_date
       end
+      validate_lock_request!(lock)
       return if start_date.nil? || end_date.nil?
 
       fence = fence_for(lock: lock)

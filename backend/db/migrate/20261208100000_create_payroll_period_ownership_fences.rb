@@ -44,7 +44,9 @@ class CreatePayrollPeriodOwnershipFences < ActiveRecord::Migration[8.1]
       t.check_constraint "source_connection_uuid ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
         name: :payroll_pof_connection_uuid_check
       t.check_constraint "state IN (#{STATES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pof_state_check
-      t.check_constraint "EXTRACT(DAY FROM native_effective_on) IN (1, 16)", name: :payroll_pof_effective_day_check
+      # EXTRACT returns NULL for infinity, which a CHECK accepts, so finiteness is explicit.
+      t.check_constraint "isfinite(native_effective_on) AND EXTRACT(DAY FROM native_effective_on) IN (1, 16)",
+        name: :payroll_pof_effective_day_check
       t.check_constraint "activation_generation >= 1", name: :payroll_pof_generation_check
       t.check_constraint "fence_nonce ~ '^[0-9a-f]{32,64}$'", name: :payroll_pof_nonce_check
       t.check_constraint "proof_checksum IS NULL OR proof_checksum ~ '^[0-9a-f]{64}$'", name: :payroll_pof_proof_checksum_check
@@ -88,7 +90,8 @@ class CreatePayrollPeriodOwnershipFences < ActiveRecord::Migration[8.1]
 
       t.check_constraint "event_type IN (#{EVENT_TYPES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_type_check
       t.check_constraint "outcome IN ('applied', 'refused')", name: :payroll_pofe_outcome_check
-      t.check_constraint "(outcome = 'refused') = (refusal_code IS NOT NULL)", name: :payroll_pofe_refusal_check
+      t.check_constraint "(outcome = 'refused' AND refusal_code IS NOT NULL AND char_length(btrim(refusal_code)) > 0) OR (outcome = 'applied' AND refusal_code IS NULL)",
+        name: :payroll_pofe_refusal_check
       t.check_constraint "from_state IN (#{EVENT_STATES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_from_state_check
       t.check_constraint "to_state IN (#{EVENT_STATES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_to_state_check
       t.check_constraint "activation_generation >= 0", name: :payroll_pofe_generation_check

@@ -33,28 +33,16 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
     }.merge(overrides))
   end
 
-  describe "reversibility and evidence retention", :truncation do
+  describe "reversibility and evidence retention" do
+    # Explicit transaction, rolled back after the example: the migration instance is
+    # called directly (bypassing the migrator's DDL transaction), and PostgreSQL's
+    # LOCK TABLE needs one open. The rollback also restores anything the example
+    # dropped or inserted, so no trigger cleanup is needed.
     around do |example|
-      self.use_transactional_tests = false
-      PayrollPeriodOwnershipFenceGuards.tables_cleanup = false if PayrollPeriodOwnershipFenceGuards.respond_to?(:tables_cleanup=)
-      example.run
-    ensure
-      unless connection.table_exists?(:payroll_period_ownership_fences) &&
-             connection.table_exists?(:payroll_period_ownership_fence_events)
-        run_migration(:up)
+      ActiveRecord::Base.transaction(requires_new: true) do
+        example.run
+        raise ActiveRecord::Rollback
       end
-      # Reset test state cleanly by recreating empty tables only if empty; if tests inserted rows,
-      # remove them via trigger bypass inside test teardown only.
-      if connection.select_value("SELECT EXISTS (SELECT 1 FROM payroll_period_ownership_fence_events)") ||
-         connection.select_value("SELECT EXISTS (SELECT 1 FROM payroll_period_ownership_fences)")
-        connection.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fence_events_append_only ON payroll_period_ownership_fence_events")
-        connection.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fences_lifecycle ON payroll_period_ownership_fences")
-        connection.execute("DELETE FROM payroll_period_ownership_fence_events")
-        connection.execute("DELETE FROM payroll_period_ownership_fences")
-        connection.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
-      end
-      User.where(id: admin.id).delete_all if defined?(@created_admin_id)
-      self.use_transactional_tests = true
     end
 
     it "reverses cleanly while both tables are empty and migrates back up" do
@@ -98,6 +86,11 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
       expect { run_migration(:down) }.to raise_error(ActiveRecord::IrreversibleMigration, /must be retained/)
       expect(connection.table_exists?(:payroll_period_ownership_fence_events)).to be(true)
     end
+
+    it "refuses to roll back only because of retained evidence, never because the table lock needs a transaction" do
+      expect(connection.transaction_open?).to be(true)
+      expect { run_migration(:down) }.not_to raise_error
+    end
   end
 
   describe "database constraints and triggers" do
@@ -127,6 +120,48 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
       end.to raise_error(ActiveRecord::StatementInvalid, /payroll_pof_effective_day_check/)
     end
 
+    it "rejects non-finite effective dates and accepts a valid boundary" do
+      admin_id = admin.id
+      insert = lambda do |effective_on|
+        connection.transaction(requires_new: true) do
+          connection.execute(<<~SQL)
+            INSERT INTO payroll_period_ownership_fences
+              (id, source_key, source_connection_uuid, state, native_effective_on, activation_generation, fence_nonce, fenced_at, accounted_at, proof_checksum, updated_by_user_id, created_at, updated_at)
+            VALUES
+              (1, 'aire_services', '#{connection_uuid}', 'fenced', '#{effective_on}', 1, '#{nonce}', NOW(), NOW(), '#{checksum}', #{admin_id}, NOW(), NOW())
+          SQL
+        end
+      end
+
+      %w[infinity -infinity].each do |value|
+        expect { insert.call(value) }.to raise_error(ActiveRecord::StatementInvalid, /payroll_pof_effective_day_check/)
+      end
+      expect { insert.call("2026-12-16") }.not_to raise_error
+      expect(PayrollPeriodOwnershipFence.sole.native_effective_on).to eq(Date.new(2026, 12, 16))
+    end
+
+    it "requires a nonblank refusal code on refused events and none on applied events" do
+      admin_id = admin.id
+      insert = lambda do |outcome, refusal_code|
+        code_sql = refusal_code.nil? ? "NULL" : connection.quote(refusal_code)
+        connection.transaction(requires_new: true) do
+          connection.execute(<<~SQL)
+            INSERT INTO payroll_period_ownership_fence_events
+              (actor_user_id, event_type, outcome, refusal_code, from_state, to_state, activation_generation, request_id, reason, created_at)
+            VALUES
+              (#{admin_id}, 'activation_refused', '#{outcome}', #{code_sql}, 'unconfigured', 'unconfigured', 0, '#{SecureRandom.uuid}', 'Evidence', NOW())
+          SQL
+        end
+      end
+
+      [ [ "refused", "" ], [ "refused", "   " ], [ "refused", nil ], [ "applied", "invalid_effective_date" ] ].each do |outcome, code|
+        expect { insert.call(outcome, code) }
+          .to raise_error(ActiveRecord::StatementInvalid, /payroll_pofe_refusal_check/), "#{outcome} / #{code.inspect}"
+      end
+      expect { insert.call("refused", "invalid_effective_date") }.not_to raise_error
+      expect { insert.call("applied", nil) }.not_to raise_error
+    end
+
     it "enforces strictly monotonic generation, immutable effective date while fenced, and no DELETE/TRUNCATE" do
       fence = create_fence!
 
@@ -144,12 +179,10 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
         end
       end.to raise_error(ActiveRecord::StatementInvalid, /immutable while the fence is active/)
 
-      # DELETE and TRUNCATE rejected by triggers
-      [ "DELETE FROM payroll_period_ownership_fences", "TRUNCATE payroll_period_ownership_fences CASCADE" ].each do |sql|
-        expect do
-          connection.transaction(requires_new: true) { connection.execute(sql) }
-        end.to raise_error(ActiveRecord::StatementInvalid, /cannot be deleted|append-only evidence/)
-      end
+      # DELETE rejected by trigger
+      expect do
+        connection.transaction(requires_new: true) { connection.execute("DELETE FROM payroll_period_ownership_fences") }
+      end.to raise_error(ActiveRecord::StatementInvalid, /Period ownership fences are retained evidence/)
 
       # Valid transition fenced -> legacy_open requires released_at & release_checksum
       expect do
@@ -169,6 +202,18 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
         proof_checksum: checksum
       )
       expect(fence.reload.native_effective_on).to eq(Date.new(2027, 1, 1))
+    end
+
+    it "refuses TRUNCATE on the fence table through its own trigger, not the event table's" do
+      create_fence!
+
+      expect do
+        connection.transaction(requires_new: true) do
+          # CASCADE also targets the event table; take its guard out so only the fence trigger can fire.
+          connection.execute("DROP TRIGGER payroll_period_ownership_fence_events_no_truncate ON payroll_period_ownership_fence_events")
+          connection.execute("TRUNCATE payroll_period_ownership_fences CASCADE")
+        end
+      end.to raise_error(ActiveRecord::StatementInvalid, /Period ownership fences are retained evidence/)
     end
 
     it "enforces append-only events (no UPDATE, DELETE, or TRUNCATE)" do

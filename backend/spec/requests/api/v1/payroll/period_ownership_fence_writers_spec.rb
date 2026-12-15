@@ -2,9 +2,18 @@
 
 require "rails_helper"
 require "openssl"
+require_relative "../../../../support/database_clock_helpers"
+require_relative "../../../../support/review_batch_helpers"
 
 RSpec.describe "Period ownership fence writer enforcement", type: :request do
   include ActiveSupport::Testing::TimeHelpers
+  include DatabaseClockHelpers
+  include ReviewBatchHelpers
+
+  # Outermost hook: the legacy closeout below freezes a batch at a fixed Dec 22 cutoff,
+  # and PostgreSQL revision timestamps must fall before it. Ruby travel_to alone leaves
+  # them on the real date, so both clocks start at a fixed pre-cutoff instant.
+  around { |example| with_shifted_database_clock(ActiveSupport::TimeZone["Pacific/Guam"].local(2026, 12, 10, 9)) { example.run } }
 
   let(:admin) { create(:user, :admin) }
   let(:employee) { create(:user, :employee, kiosk_enabled: true, kiosk_pin: "1234", time_tracking_enabled: true) }
@@ -146,6 +155,36 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
     end
   end
 
+  describe "a live shift whose nominal date was corrected onto a legacy date" do
+    it "still takes a break and clocks out: ownership follows work_date, not the clock-in instant" do
+      # Cockpit correction left work_date on legacy Dec 15 while the real clock-in stays on native Dec 16.
+      shift = create(:time_entry, user: employee, time_category: category, work_date: Date.new(2026, 12, 15),
+                     start_time: guam.local(2026, 12, 16, 8), clock_in_at: guam.local(2026, 12, 16, 8),
+                     end_time: nil, hours: 0, status: "clocked_in", entry_method: "clock", clock_source: "kiosk")
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: connection_uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("fence"),
+        in_flight_accounting: {}, updated_by_user: admin
+      )
+
+      travel_to(guam.local(2026, 12, 16, 10, 0)) do
+        post "/api/v1/time_entries/start_break", headers: auth_headers(employee)
+        expect(response).to have_http_status(:ok)
+      end
+      travel_to(guam.local(2026, 12, 16, 10, 30)) do
+        post "/api/v1/time_entries/end_break", headers: auth_headers(employee)
+        expect(response).to have_http_status(:ok)
+      end
+      travel_to(guam.local(2026, 12, 16, 12, 0)) do
+        post "/api/v1/time_entries/clock_out", headers: auth_headers(employee)
+        expect(response).to have_http_status(:ok)
+        expect(json.dig("time_entry", "status")).to eq("completed")
+      end
+      expect(shift.reload.work_date).to eq(Date.new(2026, 12, 15))
+    end
+  end
+
   describe "manual time entries, edits, deletes, and approvals" do
     it "refuses post-boundary create/move/edit/delete/approve while keeping pre-boundary shifts fully writable" do
       # Create a pre-boundary shift before fencing, activate cleanly, then seed a post-boundary shift
@@ -227,6 +266,101 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
       post "/api/v1/time_entries/#{pre_entry.id}/approve", headers: auth_headers(admin)
       expect(response).to have_http_status(:ok)
       expect(pre_entry.reload.approval_status).to eq("approved")
+    end
+  end
+
+  describe "payroll batch preview and CSV export" do
+    def seed_fence!(effective_on: Date.new(2026, 12, 16))
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: connection_uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("fence"),
+        in_flight_accounting: {}, updated_by_user: admin
+      )
+    end
+
+    def preview(start_date, end_date)
+      post "/api/v1/admin/payroll_batches/preview", params: { start_date: start_date, end_date: end_date },
+        headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:ok)
+      json
+    end
+
+    it "blocks finalization in the preview for native and boundary-overlap ranges, and leaves legacy ranges unchanged" do
+      legacy_before = preview("2026-12-01", "2026-12-15")
+      expect(legacy_before["can_finalize"]).to be(true)
+      seed_fence!
+
+      native = preview("2027-01-01", "2027-01-15")
+      expect(native["can_finalize"]).to be(false)
+      expect(native["finalization_blocked_reason"]).to include("Native Cornerstone Payroll timekeeping owns this pay period")
+
+      overlap = preview("2026-12-10", "2026-12-20")
+      expect(overlap["can_finalize"]).to be(false)
+      expect(overlap["finalization_blocked_reason"]).to include("Native Cornerstone Payroll timekeeping owns this pay period")
+
+      legacy_after = preview("2026-12-01", "2026-12-15")
+      expect(legacy_after["can_finalize"]).to be(true)
+      expect(legacy_after["finalization_blocked_reason"]).to eq(legacy_before["finalization_blocked_reason"])
+    end
+
+    it "refuses a CSV export of a native or boundary-overlap batch without auditing it, while a legacy export still succeeds" do
+      legacy = create(:payroll_batch, start_date: Date.new(2026, 12, 1), end_date: Date.new(2026, 12, 15))
+      seed_fence!
+      native = create(:payroll_batch, start_date: Date.new(2026, 12, 16), end_date: Date.new(2026, 12, 31))
+      overlap = create(:payroll_batch, start_date: Date.new(2026, 12, 10), end_date: Date.new(2026, 12, 20))
+
+      [ [ native, "native" ], [ overlap, "boundary_overlap" ] ].each do |batch, ownership|
+        get "/api/v1/admin/payroll_batches/#{batch.public_id}/export", headers: auth_headers(admin)
+        expect(response).to have_http_status(:conflict)
+        expect(json).to include("code" => "period_owned_by_native_timekeeping", "ownership" => ownership)
+      end
+      expect(AuditLog.where(action: "payroll_batch.exported")).not_to exist
+
+      get "/api/v1/admin/payroll_batches/#{legacy.public_id}/export", headers: auth_headers(admin)
+      expect(response).to have_http_status(:ok)
+      expect(AuditLog.where(action: "payroll_batch.exported").count).to eq(1)
+    end
+  end
+
+  describe "review batch undo" do
+    let(:review_category) { category }
+    let(:legacy_day) { Date.new(2026, 12, 14) }
+    let(:native_day) { Date.new(2026, 12, 16) }
+
+    it "refuses to move native shifts back to waiting, changes nothing, and still undoes a selected legacy subset" do
+      legacy_shift = clock_shift(employee, legacy_day)
+      native_shift = clock_shift(employee, native_day)
+      post_review_batch(admin, [ item_for(legacy_shift), item_for(native_shift) ])
+      expect(response).to have_http_status(:created)
+      batch_id = json["review_batch_id"]
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: connection_uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("fence"),
+        in_flight_accounting: {}, updated_by_user: admin
+      )
+      batch = ReviewBatch.find_by!(public_id: batch_id)
+      snapshot = lambda do
+        [ [ legacy_shift, native_shift ].map { |entry| entry.reload.attributes },
+          batch.review_batch_items.reload.map(&:attributes), batch.reload.undone_at ]
+      end
+      before = snapshot.call
+
+      [ nil, [ native_shift.id ], [ legacy_shift.id, native_shift.id ] ].each do |entry_ids|
+        params = entry_ids ? { entry_ids: entry_ids } : {}
+        post "/api/v1/time_entries/review_batches/#{batch_id}/undo", params: params, headers: headers_for(admin), as: :json
+        expect(response).to have_http_status(:conflict)
+        expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+        expect(snapshot.call).to eq(before)
+      end
+      expect(AuditLog.where(action: "time_entry.approval_undone")).not_to exist
+
+      post "/api/v1/time_entries/review_batches/#{batch_id}/undo", params: { entry_ids: [ legacy_shift.id ] },
+        headers: headers_for(admin), as: :json
+      expect(response).to have_http_status(:ok)
+      expect(legacy_shift.reload.approval_status).to eq("pending")
+      expect(native_shift.reload.approval_status).to eq("approved")
     end
   end
 
@@ -385,6 +519,8 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
 
       legacy_batch = legacy_period.reload.payroll_batch
       expect(legacy_batch).to be_present
+      # The seeded Dec 10 shift is paid in the legacy batch, not silently excluded by the cutoff.
+      expect(legacy_batch.payroll_batch_entries.sum(:total_hours)).to eq(8)
 
       # Legacy batch CSV export succeeds!
       get "/api/v1/admin/payroll_batches/#{legacy_batch.public_id}/export", headers: auth_headers(admin)

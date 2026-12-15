@@ -122,6 +122,49 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
     end
   end
 
+  describe "gate value and input bounds" do
+    before { ENV["PAYROLL_SHARED_SECRET"] = shared_secret }
+
+    it "keeps every endpoint dark for an unrecognized flag value that Rails' boolean cast would treat as true" do
+      ENV["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"] = "disabled"
+
+      get "/api/v1/admin/payroll_period_ownership_fence", headers: auth_headers(admin)
+      expect(response).to have_http_status(:not_found)
+      expect(json["code"]).to eq("period_ownership_fence_disabled")
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: { request_id: SecureRandom.uuid, reason: "Dark", external_fence_request: fence_request },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:not_found)
+      expect(PayrollPeriodOwnershipFence.count).to eq(0)
+    end
+
+    it "applies the same precreated_drafts range to inventory and activation" do
+      ENV["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"] = "true"
+
+      [ "2147483648", "-1", "abc", "1_0", "1.5" ].each do |value|
+        get "/api/v1/admin/payroll_period_ownership_fence/inventory",
+            params: { native_effective_on: "2026-12-16", precreated_drafts: value }, headers: auth_headers(admin)
+        expect(response).to have_http_status(:unprocessable_entity), value
+        expect(json["code"]).to eq("invalid_fence_request")
+      end
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: { request_id: SecureRandom.uuid, reason: "Too many drafts", precreated_drafts: 2_147_483_648,
+                     external_fence_request: fence_request },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(json["code"]).to eq("invalid_fence_request")
+
+      [ "1", "2147483647", "" ].each do |value|
+        get "/api/v1/admin/payroll_period_ownership_fence/inventory",
+            params: { native_effective_on: "2026-12-16", precreated_drafts: value }, headers: auth_headers(admin)
+        expect(response).to have_http_status(:ok), value
+      end
+      expect(json.dig("in_flight", "precreated_drafts")).to eq(0)
+    end
+  end
+
   describe "full two-sided handshake over HTTP" do
     before do
       ENV["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"] = "true"
@@ -223,6 +266,19 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
       expect(json["post_boundary_time_entries"]).to eq(0)
       expect(json["recent_events"].map { |e| e["event_type"] })
         .to include("activation_applied", "release_applied", "stale_generation_rejected")
+    end
+
+    it "serializes fence, event and proof from the transition's own result" do
+      expect(Payroll::PeriodOwnershipFence::Presenter).to receive(:show)
+        .with(fence: an_instance_of(PayrollPeriodOwnershipFence)).and_call_original
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: { request_id: SecureRandom.uuid, reason: "Activate", external_fence_request: fence_request },
+           headers: auth_headers(owner), as: :json
+
+      expect(response).to have_http_status(:created)
+      expect(json.dig("fence", "activation_generation")).to eq(json.dig("event", "activation_generation"))
+      expect(json.dig("fence", "proof_checksum")).to eq(json.dig("external_fence_verification", "checksum"))
     end
 
     it "surfaces post_boundary_time_entries on inventory and returns 409 post_boundary_time_exists or 422 generation errors over HTTP" do

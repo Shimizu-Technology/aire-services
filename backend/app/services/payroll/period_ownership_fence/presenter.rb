@@ -8,22 +8,40 @@ module Payroll
 
       module_function
 
-      def show(now: Time.current)
-        fence = PeriodOwnershipFence.fence_for
-        events = PayrollPeriodOwnershipFenceEvent.recent.limit(RECENT_EVENTS_LIMIT).includes(:actor_user).to_a
+      # Pass `fence:` to render a transition's own result instead of re-reading
+      # the singleton row. Everything else is read in one REPEATABLE READ
+      # snapshot so a release committing mid-read cannot pair an old fence
+      # generation with a newer event.
+      def show(now: Time.current, fence: :load)
+        snapshot do
+          fence = PeriodOwnershipFence.fence_for if fence == :load
+          events = PayrollPeriodOwnershipFenceEvent.recent.limit(RECENT_EVENTS_LIMIT).includes(:actor_user).to_a
 
-        {
-          contract_version: CONTRACT_VERSION,
-          source_key: SOURCE_KEY,
-          configured: fence.present?,
-          fence: fence ? serialize_fence(fence) : nil,
-          inventory: fence ? Inventory.snapshot(native_effective_on: fence.native_effective_on, now: now) : nil,
-          post_boundary_time_entries: fence ? Inventory.post_boundary_time_entries_count(fence.native_effective_on) : nil,
-          recent_events: events.map { |event| serialize_event(event) }
-        }
+          {
+            contract_version: CONTRACT_VERSION,
+            source_key: SOURCE_KEY,
+            configured: fence.present?,
+            fence: fence ? serialize_fence(fence) : nil,
+            inventory: fence ? Inventory.snapshot(native_effective_on: fence.native_effective_on, now: now) : nil,
+            post_boundary_time_entries: fence ? Inventory.post_boundary_time_entries_count(fence.native_effective_on) : nil,
+            recent_events: events.map { |event| serialize_event(event) }
+          }
+        end
+      end
+
+      # PostgreSQL rejects an isolation change inside an open transaction, so a
+      # caller that already holds one keeps the snapshot it chose.
+      def snapshot(&block)
+        return yield if ActiveRecord::Base.connection.transaction_open?
+
+        ActiveRecord::Base.transaction(isolation: :repeatable_read, &block)
       end
 
       def inventory(native_effective_on: nil, precreated_drafts: 0, now: Time.current)
+        snapshot { inventory_snapshot(native_effective_on: native_effective_on, precreated_drafts: precreated_drafts, now: now) }
+      end
+
+      def inventory_snapshot(native_effective_on:, precreated_drafts:, now:)
         fence = PeriodOwnershipFence.fence_for
         effective_on = if native_effective_on.present?
           parse_date!(native_effective_on)

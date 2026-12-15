@@ -1770,7 +1770,7 @@ CREATE TABLE public.payroll_period_ownership_fence_events (
     CONSTRAINT payroll_pofe_generation_check CHECK ((activation_generation >= 0)),
     CONSTRAINT payroll_pofe_outcome_check CHECK (((outcome)::text = ANY ((ARRAY['applied'::character varying, 'refused'::character varying])::text[]))),
     CONSTRAINT payroll_pofe_reason_check CHECK (((char_length(btrim(reason)) >= 1) AND (char_length(btrim(reason)) <= 500))),
-    CONSTRAINT payroll_pofe_refusal_check CHECK ((((outcome)::text = 'refused'::text) = (refusal_code IS NOT NULL))),
+    CONSTRAINT payroll_pofe_refusal_check CHECK (((((outcome)::text = 'refused'::text) AND (refusal_code IS NOT NULL) AND (char_length(btrim((refusal_code)::text)) > 0)) OR (((outcome)::text = 'applied'::text) AND (refusal_code IS NULL)))),
     CONSTRAINT payroll_pofe_request_check CHECK (((request_id)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
     CONSTRAINT payroll_pofe_to_state_check CHECK (((to_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
     CONSTRAINT payroll_pofe_type_check CHECK (((event_type)::text = ANY ((ARRAY['activation_applied'::character varying, 'activation_refused'::character varying, 'release_applied'::character varying, 'release_refused'::character varying, 'stale_generation_rejected'::character varying])::text[])))
@@ -1819,7 +1819,7 @@ CREATE TABLE public.payroll_period_ownership_fences (
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
     CONSTRAINT payroll_pof_connection_uuid_check CHECK (((source_connection_uuid)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
-    CONSTRAINT payroll_pof_effective_day_check CHECK ((EXTRACT(day FROM native_effective_on) = ANY (ARRAY[(1)::numeric, (16)::numeric]))),
+    CONSTRAINT payroll_pof_effective_day_check CHECK ((isfinite(native_effective_on) AND (EXTRACT(day FROM native_effective_on) = ANY (ARRAY[(1)::numeric, (16)::numeric])))),
     CONSTRAINT payroll_pof_fenced_proof_check CHECK ((((state)::text <> 'fenced'::text) OR ((fenced_at IS NOT NULL) AND (accounted_at IS NOT NULL) AND (proof_checksum IS NOT NULL)))),
     CONSTRAINT payroll_pof_generation_check CHECK ((activation_generation >= 1)),
     CONSTRAINT payroll_pof_nonce_check CHECK (((fence_nonce)::text ~ '^[0-9a-f]{32,64}$'::text)),

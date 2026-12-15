@@ -26,19 +26,10 @@ module Api
 
         def inventory
           Current.domain_audit_recorded = true
-          precreated = params[:precreated_drafts].present? ? Integer(params[:precreated_drafts].to_s, 10) : 0
-          if precreated.negative?
-            return render json: { code: "invalid_fence_request", error: "precreated_drafts must be a non-negative integer." },
-                          status: :unprocessable_entity
-          end
-
           render json: ::Payroll::PeriodOwnershipFence::Presenter.inventory(
             native_effective_on: params[:native_effective_on],
-            precreated_drafts: precreated
+            precreated_drafts: precreated_drafts_param
           )
-        rescue ArgumentError, TypeError
-          render json: { code: "invalid_fence_request", error: "precreated_drafts must be a non-negative integer." },
-                 status: :unprocessable_entity
         end
 
         def activate
@@ -80,13 +71,27 @@ module Api
           request.request_parameters
         end
 
+        # Same range as activation: a digits-only query string within 0..MAX_GENERATION.
+        def precreated_drafts_param
+          raw = params[:precreated_drafts]
+          return 0 if raw.blank?
+
+          text = raw.to_s
+          value = text.match?(/\A\d+\z/) ? text.to_i : text
+          ::Payroll::PeriodOwnershipFence.validate_draft_count!(value)
+        end
+
         def transitions
           ::Payroll::PeriodOwnershipFence::Transitions.new(actor: current_user)
         end
 
         def respond_with_result(result, created:)
           response.headers["X-Idempotent-Replay"] = "true" if result.replayed
-          payload = ::Payroll::PeriodOwnershipFence::Presenter.show
+          # `fence`, `event` and `external_fence_verification` come from this
+          # transition's own result so a concurrent release cannot pair a newer
+          # fence with this event or proof. `inventory` and `recent_events` are
+          # live reads taken after the transition.
+          payload = ::Payroll::PeriodOwnershipFence::Presenter.show(fence: result.fence)
           payload[:event] = ::Payroll::PeriodOwnershipFence::Presenter.serialize_event(result.event) if result.event
           payload[:external_fence_verification] = result.verification if result.verification
           render json: payload, status: created && !result.replayed ? :created : :ok

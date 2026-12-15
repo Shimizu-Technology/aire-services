@@ -90,9 +90,7 @@ class TimeClockService
       parsed = corrected_end_time.present? ? parse_corrected_stop!(entry, corrected_end_time, now) : nil
       reject_short_segment!(entry, attempted_at: parsed || now)
       clock_write_transaction do
-        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
-          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
-        )
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date ])
         guam_now = now.in_time_zone(business_timezone)
         effective_end = parsed || now
         # A correction can precede a recorded break, or fall inside one.
@@ -157,9 +155,7 @@ class TimeClockService
       raise ClockError, "You are already on a break" if entry.status == "on_break"
 
       clock_write_transaction do
-        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
-          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
-        )
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date ])
         now = Time.current
         entry.time_entry_breaks.create!(start_time: now)
         entry.admin_override = true if admin_override_by.present?
@@ -184,9 +180,7 @@ class TimeClockService
       raise ClockError, "No active break found" unless active_break
 
       clock_write_transaction do
-        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
-          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date ]
-        )
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date ])
         active_break.close!
         entry.admin_override = true if admin_override_by.present?
         entry.update!(status: "clocked_in")
@@ -220,9 +214,7 @@ class TimeClockService
       new_entry = nil
 
       clock_write_transaction do
-        Payroll::PeriodOwnershipFence.require_work_dates_writable!(
-          work_dates: [ entry.work_date, entry.clock_in_at&.in_time_zone(business_timezone)&.to_date, today ]
-        )
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date, today ])
         previous_time_category_id = entry.time_category_id
 
         if entry.status == "on_break"

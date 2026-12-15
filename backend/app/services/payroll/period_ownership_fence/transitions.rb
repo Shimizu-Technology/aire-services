@@ -41,8 +41,12 @@ module Payroll
       def activate(request_id:, reason:, external_fence_request:, account_for_in_flight: false, precreated_drafts: 0)
         normalized_request_id = validate_request_id!(request_id)
         normalized_reason = validate_reason!(reason)
-        parsed_drafts = parse_non_negative_int!(precreated_drafts, "precreated_drafts")
+        parsed_drafts = PeriodOwnershipFence.validate_draft_count!(precreated_drafts)
         account_flag = ActiveModel::Type::Boolean.new.cast(account_for_in_flight) == true
+        @request_fingerprint = fingerprint_for(
+          "activate", request: raw_hash(external_fence_request),
+          account_for_in_flight: account_flag, precreated_drafts: parsed_drafts
+        )
 
         outcome = nil
         ActiveRecord::Base.transaction do
@@ -71,6 +75,7 @@ module Payroll
       def release(request_id:, reason:, external_release:)
         normalized_request_id = validate_request_id!(request_id)
         normalized_reason = validate_reason!(reason)
+        @request_fingerprint = fingerprint_for("release", request: raw_hash(external_release))
 
         outcome = nil
         ActiveRecord::Base.transaction do
@@ -203,12 +208,12 @@ module Payroll
           end
         end
 
-        # Verify shared secret is configured before writing or mutating state.
-        begin
-          Proof.resolve_shared_secret!(env: env)
-        rescue Error => e
+        # Date rules come first: a request the runbook excludes from the generation
+        # baseline must not advance it just because the secret is also missing.
+        date_error = validate_effective_date(parsed[:native_effective_on])
+        if date_error
           return record_refusal(
-            fence: fence, step: "activate", event_type: "activation_refused", error: e,
+            fence: fence, step: "activate", event_type: "activation_refused", error: date_error,
             request_id: request_id, reason: reason,
             activation_generation: parsed[:activation_generation],
             native_effective_on: parsed[:native_effective_on],
@@ -217,10 +222,12 @@ module Payroll
           )
         end
 
-        date_error = validate_effective_date(parsed[:native_effective_on])
-        if date_error
+        # Verify shared secret is configured before writing or mutating state.
+        begin
+          Proof.resolve_shared_secret!(env: env)
+        rescue Error => e
           return record_refusal(
-            fence: fence, step: "activate", event_type: "activation_refused", error: date_error,
+            fence: fence, step: "activate", event_type: "activation_refused", error: e,
             request_id: request_id, reason: reason,
             activation_generation: parsed[:activation_generation],
             native_effective_on: parsed[:native_effective_on],
@@ -282,6 +289,28 @@ module Payroll
               "post_boundary_time_entries" => post_boundary_count,
               "time_entry_ids" => sample_ids
             },
+            in_flight_inventory: in_flight_accounting
+          )
+        end
+
+        # Local guard: a delivery worker may have claimed a post-boundary finalized-batch
+        # event before the fence and still be sending it. Accounting for the pending
+        # event would not stop that send, so wait until the attempt resolves.
+        outstanding_sends = Inventory.outbox_sends_possibly_outstanding_count(parsed[:native_effective_on], now: now)
+        if outstanding_sends.positive?
+          error = Error.new(
+            "post_boundary_delivery_in_flight",
+            "AIRE may still be sending #{outstanding_sends} finalized-batch #{outstanding_sends == 1 ? 'event' : 'events'} for pay periods on or after #{parsed[:native_effective_on].iso8601}. Retry once the delivery attempt finishes.",
+            status: :conflict,
+            details: { outstanding_sends: outstanding_sends }
+          )
+          return record_refusal(
+            fence: fence, step: "activate", event_type: "activation_refused", error: error,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
             in_flight_inventory: in_flight_accounting
           )
         end
@@ -542,10 +571,7 @@ module Payroll
           )
         end
 
-        incoming_gen = incoming["activation_generation"]
-        incoming_date = incoming["native_effective_on"]
-        if (incoming_gen.is_a?(Integer) && existing.activation_generation != incoming_gen) ||
-           (incoming_date.present? && existing.native_effective_on.present? && existing.native_effective_on.iso8601 != incoming_date.to_s)
+        if replay_mismatch?(existing, incoming)
           return Error.new(
             "request_reused",
             "That request_id was already used with different fence parameters.",
@@ -557,7 +583,7 @@ module Payroll
           status = %w[
             stale_fence_generation boundary_overlaps_pay_period external_in_flight_unaccounted
             post_boundary_time_exists effective_date_immutable_while_fenced source_connection_mismatch
-            fence_not_configured fence_not_active
+            fence_not_configured fence_not_active post_boundary_delivery_in_flight
           ].include?(existing.refusal_code) ? :conflict : :unprocessable_entity
           return Error.new(
             existing.refusal_code,
@@ -571,6 +597,18 @@ module Payroll
           Proof.build_activation_verification(fence: fence, env: env)
         end
         Result.new(fence: fence, event: existing, replayed: true, verification: verification)
+      end
+
+      # A stored fingerprint of the whole submitted operation decides replay. Events
+      # recorded without one fall back to comparing generation and date.
+      def replay_mismatch?(existing, incoming)
+        stored = existing.payload.is_a?(Hash) ? existing.payload["request_fingerprint"] : nil
+        return stored != @request_fingerprint if stored.present?
+
+        incoming_gen = incoming["activation_generation"]
+        incoming_date = incoming["native_effective_on"]
+        (incoming_gen.is_a?(Integer) && existing.activation_generation != incoming_gen) ||
+          (incoming_date.present? && existing.native_effective_on.present? && existing.native_effective_on.iso8601 != incoming_date.to_s)
       end
 
       def recorded_step_for(event)
@@ -638,7 +676,7 @@ module Payroll
           fence_nonce: fence_nonce,
           request_id: request_id,
           proof_checksum: proof_checksum,
-          payload: payload || {},
+          payload: (payload || {}).merge("request_fingerprint" => @request_fingerprint).compact,
           in_flight_inventory: in_flight_inventory || {},
           reason: reason,
           created_at: now
@@ -698,13 +736,15 @@ module Payroll
         raise Error.new("invalid_reason", "reason must be between 1 and 500 characters.")
       end
 
-      def parse_non_negative_int!(value, name)
-        return 0 if value.nil? || value == ""
-        unless value.is_a?(Integer) && value.between?(0, MAX_GENERATION)
-          raise Error.new("invalid_fence_request", "#{name} must be an integer between 0 and #{MAX_GENERATION}.")
-        end
+      # The submitted operation exactly as received (signature included), so a retry
+      # that changes any signed or accounting input is a different request.
+      def raw_hash(raw)
+        hash = raw.respond_to?(:to_unsafe_h) ? raw.to_unsafe_h : raw
+        hash.is_a?(Hash) ? hash.deep_stringify_keys : {}
+      end
 
-        value
+      def fingerprint_for(step, **operation)
+        CanonicalPayload.checksum({ "step" => step }.merge(operation.deep_stringify_keys))
       end
 
       def sanitized_hash(raw)

@@ -2,6 +2,7 @@
 
 require "rails_helper"
 require "openssl"
+require Rails.root.join("db/migrate/support/payroll_period_ownership_fence_guards").to_s
 
 RSpec.describe Payroll::PeriodOwnershipFence do
   let(:admin) { create(:user, :admin) }
@@ -66,6 +67,13 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect(described_class.enabled?(env: {})).to be(false)
       expect(described_class.enabled?(env: { "PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED" => "false" })).to be(false)
       expect(described_class.enabled?(env: { "PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED" => "true" })).to be(true)
+    end
+
+    it "treats an unrecognized value as dark instead of letting Rails' boolean cast open the gate" do
+      %w[disabled off no 1 yes on enabled].each do |value|
+        expect(described_class.enabled?(env: { "PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED" => value })).to be(false), value
+      end
+      expect(described_class.enabled?(env: { "PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED" => " TRUE " })).to be(true)
     end
 
     it "keeps enforcing an existing fence row even when the feature flag is later toggled off" do
@@ -450,7 +458,6 @@ RSpec.describe Payroll::PeriodOwnershipFence do
 
       # Tampered checksum rejected
       tampered = signed_release
-      tampered["native_in_flight"]["open_shifts"] = 0
       tampered["checksum"] = Digest::SHA256.hexdigest("tampered")
       expect do
         transitions(at: now + 2.hours).release(
@@ -459,6 +466,33 @@ RSpec.describe Payroll::PeriodOwnershipFence do
           external_release: tampered
         )
       end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("external_release_checksum_invalid") }
+
+      # A signed timestamp changed to another valid time, with the old checksum and
+      # signature kept, must fail: the proof binds released_at.
+      retimed = signed_release
+      retimed["released_at"] = (now + 1.hour + 10.minutes).utc.iso8601
+      expect do
+        transitions(at: now + 2.hours).release(
+          request_id: SecureRandom.uuid,
+          reason: "Retimed release",
+          external_release: retimed
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("external_release_checksum_invalid") }
+
+      # Both timestamps validly re-signed, but released_at precedes native_fenced_at.
+      expect do
+        transitions(at: now + 2.hours).release(
+          request_id: SecureRandom.uuid,
+          reason: "Release before native fence",
+          external_release: signed_release({
+            "native_fenced_at" => (now + 1.hour + 5.minutes).utc.iso8601,
+            "released_at" => (now + 1.hour).utc.iso8601
+          })
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("external_release_invalid")
+        expect(error.message).to include("released_at")
+      end
 
       # Non-zero native_in_flight rejected
       expect do
@@ -725,20 +759,21 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       )
 
       stale_activate_request_id = SecureRandom.uuid
+      stale_nonce = SecureRandom.hex(16)
       expect do
         transitions.activate(
           request_id: stale_activate_request_id,
           reason: "Stale activate gen 1",
-          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => stale_nonce)
         )
       end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("stale_fence_generation") }
 
-      # Replaying on the SAME step (activate) replays the stale refusal
+      # Replaying the identical operation on the SAME step (activate) replays the stale refusal
       expect do
         transitions.activate(
           request_id: stale_activate_request_id,
           reason: "Stale activate gen 1 replay",
-          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => SecureRandom.hex(16))
+          external_fence_request: fence_request("activation_generation" => 1, "fence_nonce" => stale_nonce)
         )
       end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
         expect(error.code).to eq("stale_fence_generation")
@@ -780,20 +815,254 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     end
   end
 
+  describe "request replay fingerprint" do
+    def activate_with(request_id, request, **options)
+      transitions.activate(request_id: request_id, reason: "Fingerprint check", external_fence_request: request, **options)
+    end
+
+    it "replays only an identical operation and refuses the same request_id with a changed nonce or accounting input" do
+      request_id = SecureRandom.uuid
+      request = fence_request
+      applied = activate_with(request_id, request)
+
+      replay = activate_with(request_id, request)
+      expect(replay.replayed).to be(true)
+      expect(replay.event.id).to eq(applied.event.id)
+      expect(replay.verification["fence_nonce"]).to eq(nonce)
+
+      [
+        [ fence_request("fence_nonce" => SecureRandom.hex(16)), {} ],
+        [ request, { account_for_in_flight: true } ],
+        [ request, { precreated_drafts: 1 } ]
+      ].each do |changed_request, options|
+        expect { activate_with(request_id, changed_request, **options) }
+          .to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect([ e.code, e.status ]).to eq([ "request_reused", :conflict ]) }
+      end
+    end
+
+    it "refuses a release retry whose signed payload changed instead of acknowledging the original" do
+      activate_with(SecureRandom.uuid, fence_request)
+      request_id = SecureRandom.uuid
+      release = signed_release
+      applied = transitions(at: now + 2.hours).release(request_id: request_id, reason: "Release", external_release: release)
+
+      replay = transitions(at: now + 2.hours).release(request_id: request_id, reason: "Retry", external_release: release)
+      expect([ replay.replayed, replay.event.id ]).to eq([ true, applied.event.id ])
+
+      other = signed_release({ "released_at" => (now + 1.hour + 6.minutes).utc.iso8601 })
+      expect do
+        transitions(at: now + 2.hours).release(request_id: request_id, reason: "Changed", external_release: other)
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("request_reused") }
+    end
+
+    it "replays a refusal with the original code even when the submitted date differs from the fence's date" do
+      activate_with(SecureRandom.uuid, fence_request)
+      request_id = SecureRandom.uuid
+      mismatched = signed_release({ "native_effective_on" => "2026-12-31" })
+
+      2.times do |attempt|
+        expect do
+          transitions(at: now + 2.hours).release(request_id: request_id, reason: "Mismatch #{attempt}", external_release: mismatched)
+        end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+          expect(error.code).to eq("external_release_mismatch")
+          expect(error.details[:replayed_refusal]).to be(true) if attempt.positive?
+        end
+      end
+
+      changed = signed_release({ "native_effective_on" => "2026-12-31" })
+      expect do
+        transitions(at: now + 2.hours).release(request_id: request_id, reason: "Changed", external_release: changed)
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("request_reused") }
+    end
+  end
+
+  describe "generation baseline ordering" do
+    it "does not count a request refused for an invalid date, even when the shared secret is also missing" do
+      expect do
+        transitions(custom_env: {}).activate(
+          request_id: SecureRandom.uuid, reason: "Bad date, no secret",
+          external_fence_request: fence_request("activation_generation" => 5, "native_effective_on" => "2026-12-17")
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("invalid_effective_date") }
+
+      expect do
+        transitions.activate(
+          request_id: SecureRandom.uuid, reason: "Jump after invalid date",
+          external_fence_request: fence_request("activation_generation" => 10)
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("generation_jump_too_large")
+        expect(error.details[:baseline_generation]).to eq(0)
+      end
+    end
+
+    it "still advances the baseline for a valid request refused only because the secret is missing" do
+      expect do
+        transitions(custom_env: {}).activate(
+          request_id: SecureRandom.uuid, reason: "No secret yet",
+          external_fence_request: fence_request("activation_generation" => 5)
+        )
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("external_proof_unverifiable") }
+
+      result = transitions.activate(
+        request_id: SecureRandom.uuid, reason: "Secret configured",
+        external_fence_request: fence_request("activation_generation" => 10)
+      )
+      expect(result.fence.activation_generation).to eq(10)
+    end
+  end
+
+  describe "inventory details" do
+    let(:inventory) { Payroll::PeriodOwnershipFence::Inventory }
+
+    before do
+      PayrollLockRollout.configure!(starts_on: "2026-10-16", actor: "spec", reason: "Configured for ownership fence spec")
+    end
+
+    def period_after_boundary(lock_mode: "scheduled", external_id: "dec-b", start_date: "2026-12-16", end_date: "2026-12-31",
+                              pay_date: "2027-01-15", cutoff_at: guam.local(2027, 1, 8, 17))
+      create(:payroll_calendar_period, external_pay_period_id: external_id, start_date: start_date, end_date: end_date,
+        pay_date: pay_date, cutoff_at: cutoff_at, lock_mode: lock_mode,
+        # A manual period starts before its enforcement date (database rule).
+        cutoff_enforcement_starts_on: lock_mode == "manual" ? "2027-01-01" : "2026-10-16")
+    end
+
+    def deferred_request(period, occurred_at:, **metadata)
+      AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
+        outcome: "deferred", occurred_at: occurred_at, metadata: { requested_action: "change" }.merge(metadata))
+    end
+
+    it "counts only periods the finalizer worker can pick up, never a manual-lock period" do
+      period_after_boundary(lock_mode: "manual", external_id: "dec-manual")
+      expect(inventory.pending_finalizers_count(effective_on)).to eq(0)
+
+      period_after_boundary(external_id: "jan-a", start_date: "2027-01-01", end_date: "2027-01-15",
+        pay_date: "2027-01-29", cutoff_at: guam.local(2027, 1, 22, 17))
+      expect(inventory.pending_finalizers_count(effective_on)).to eq(1)
+    end
+
+    it "keeps a deferred lock-time request undelivered past the duplicate-request minute until it resolves" do
+      period = period_after_boundary
+      deferred_request(period, occurred_at: now - 10.minutes, requested_cutoff_at: (now + 3.days).iso8601)
+      expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+      PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 2, publication_id: SecureRandom.uuid,
+        request_checksum: Digest::SHA256.hexdigest("v2"), payload: {}, published_at: now)
+      expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+    end
+
+    it "stops counting a deferred request once Cornerstone's rejection is recorded or its requested time has passed" do
+      rejected = period_after_boundary
+      deferred_request(rejected, occurred_at: now - 10.minutes, requested_cutoff_at: (now + 3.days).iso8601)
+      expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+      AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: rejected,
+        event_category: "payroll", outcome: "failed", occurred_at: now - 5.minutes, metadata: { schedule_version: 2, error: "too close" })
+      expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+
+      expired = period_after_boundary(external_id: "jan-a", start_date: "2027-01-01", end_date: "2027-01-15",
+        pay_date: "2027-01-29", cutoff_at: guam.local(2027, 1, 22, 17))
+      deferred_request(expired, occurred_at: now - 3.hours, requested_cutoff_at: (now - 1.hour).iso8601)
+      expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+    end
+
+    describe "outbox sends that may still be in flight" do
+      def outbox_event(period, last_attempt_at:)
+        PayrollOutboxEvent.create!(payroll_calendar_period: period, event_type: "payroll_batch.finalized", occurred_at: now,
+          payload: {}, delivery_status: "pending", delivery_attempts: 1, last_delivery_attempt_at: last_attempt_at,
+          next_delivery_attempt_at: last_attempt_at + Payroll::OutboxDispatcher::CLAIM_TIMEOUT)
+      end
+
+      def activate_accounting
+        transitions.activate(request_id: SecureRandom.uuid, reason: "Account for pending work",
+          external_fence_request: fence_request, account_for_in_flight: true)
+      end
+
+      it "refuses activation with 409 post_boundary_delivery_in_flight while a post-boundary claim may still send" do
+        outbox_event(period_after_boundary, last_attempt_at: now - 10.seconds)
+
+        expect { activate_accounting }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+          expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
+          expect(error.details[:outstanding_sends]).to eq(1)
+        end
+        expect(PayrollPeriodOwnershipFence.count).to eq(0)
+        expect(PayrollPeriodOwnershipFenceEvent.last.refusal_code).to eq("post_boundary_delivery_in_flight")
+      end
+
+      it "accounts for the pending event once its claim window has passed" do
+        outbox_event(period_after_boundary, last_attempt_at: now - 5.minutes)
+
+        result = activate_accounting
+        expect(result.verification["in_flight"]["in_flight_imports"]).to eq("observed" => 1, "accounted" => 1)
+      end
+
+      it "leaves a pre-boundary delivery in flight alone" do
+        pre_boundary = period_after_boundary(external_id: "dec-a", start_date: "2026-12-01", end_date: "2026-12-15",
+          pay_date: "2026-12-31", cutoff_at: guam.local(2026, 12, 24, 17))
+        outbox_event(pre_boundary, last_attempt_at: now - 10.seconds)
+
+        expect(activate_accounting.fence.state).to eq("fenced")
+      end
+    end
+  end
+
+  describe "presenter snapshots" do
+    it "reads inside one REPEATABLE READ transaction unless the caller already holds one" do
+      allow(ActiveRecord::Base.connection).to receive(:transaction_open?).and_return(false)
+      expect(ActiveRecord::Base).to receive(:transaction).with(isolation: :repeatable_read).and_yield
+
+      expect(Payroll::PeriodOwnershipFence::Presenter.show).to include(configured: false)
+    end
+
+    it "renders a supplied transition fence instead of re-reading the singleton row" do
+      activated = transitions.activate(request_id: SecureRandom.uuid, reason: "Activate", external_fence_request: fence_request)
+      transitions(at: now + 2.hours).release(request_id: SecureRandom.uuid, reason: "Release", external_release: signed_release)
+
+      expect(PayrollPeriodOwnershipFence.sole.state).to eq("legacy_open")
+      shown = Payroll::PeriodOwnershipFence::Presenter.show(fence: activated.fence)
+      expect(shown.dig(:fence, :state)).to eq("fenced")
+    end
+  end
+
   describe "FOR SHARE / FOR UPDATE concurrency serialization" do
+    # Class-level so no fixture transaction pins every thread to one shared connection.
+    self.use_transactional_tests = false
+
     around do |example|
-      self.use_transactional_tests = false
       example.run
     ensure
-      conn = ActiveRecord::Base.connection
-      conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fence_events_append_only ON payroll_period_ownership_fence_events")
-      conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fences_lifecycle ON payroll_period_ownership_fences")
-      conn.execute("DELETE FROM payroll_period_ownership_fence_events")
-      conn.execute("DELETE FROM payroll_period_ownership_fences")
-      conn.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
-      AuditLog.where(auditable_type: "PayrollPeriodOwnershipFenceEvent").delete_all
-      User.where(id: admin.id).delete_all
-      self.use_transactional_tests = true
+      # One transaction: a cleanup error rolls the trigger drop back, so the row
+      # guards are never left disabled on the test database.
+      ActiveRecord::Base.transaction do
+        conn = ActiveRecord::Base.connection
+        conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fence_events_append_only ON payroll_period_ownership_fence_events")
+        conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fences_lifecycle ON payroll_period_ownership_fences")
+        conn.execute("DELETE FROM payroll_period_ownership_fence_events")
+        conn.execute("DELETE FROM payroll_period_ownership_fences")
+        conn.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
+        AuditLog.where(auditable_type: "PayrollPeriodOwnershipFenceEvent").delete_all
+        User.where(id: admin.id).delete_all
+      end
+    end
+
+    # Ungranted shared request on the fence's advisory key, seen from this connection.
+    def writer_waiting_on_fence_lock?
+      ActiveRecord::Base.connection.select_value(<<~SQL.squish)
+        SELECT EXISTS (
+          SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'
+            AND classid = 0 AND objid = #{described_class::ADVISORY_LOCK_KEY}
+        )
+      SQL
+    end
+
+    def wait_until(timeout: 5)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      until yield
+        return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+        sleep 0.02
+      end
+      true
     end
 
     it "serializes concurrent writers behind an in-flight fence activation so no write slips past the commit" do
@@ -801,55 +1070,64 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       locked = Queue.new
       proceed = Queue.new
       writer_result = nil
+      activator = writer = nil
 
-      activator = Thread.new do
-        ActiveRecord::Base.connection_pool.with_connection do
-          ActiveRecord::Base.transaction do
-            described_class.acquire_exclusive_lock!
-            locked << :acquired
-            proceed.pop
-            fence = PayrollPeriodOwnershipFence.create!(
-              id: 1,
-              source_key: "aire_services",
-              source_connection_uuid: connection_uuid,
-              state: "fenced",
-              native_effective_on: effective_on,
-              activation_generation: 1,
-              fence_nonce: nonce,
-              fenced_at: now,
-              accounted_at: now,
-              proof_checksum: Digest::SHA256.hexdigest("concurrent"),
-              in_flight_accounting: {},
-              updated_by_user_id: admin_id
-            )
-            fence
+      begin
+        activator = Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection do
+            ActiveRecord::Base.transaction do
+              described_class.acquire_exclusive_lock!
+              locked << :acquired
+              proceed.pop
+              PayrollPeriodOwnershipFence.create!(
+                id: 1,
+                source_key: "aire_services",
+                source_connection_uuid: connection_uuid,
+                state: "fenced",
+                native_effective_on: effective_on,
+                activation_generation: 1,
+                fence_nonce: nonce,
+                fenced_at: now,
+                accounted_at: now,
+                proof_checksum: Digest::SHA256.hexdigest("concurrent"),
+                in_flight_accounting: {},
+                updated_by_user_id: admin_id
+              )
+            end
           end
         end
-      end
 
-      locked.pop
+        acquired = locked.pop(timeout: 5)
+        activator.value unless acquired || activator.alive? # re-raises the worker's error
+        expect(acquired).to eq(:acquired)
 
-      writer = Thread.new do
-        ActiveRecord::Base.connection_pool.with_connection do
-          ActiveRecord::Base.transaction do
-            described_class.require_work_date_writable!(work_date: effective_on)
-            writer_result = :allowed
+        writer = Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection do
+            ActiveRecord::Base.transaction do
+              described_class.require_work_date_writable!(work_date: effective_on)
+              writer_result = :allowed
+            end
+          rescue Payroll::PeriodOwnershipFence::PeriodOwnedByNative => e
+            writer_result = e.code
           end
-        rescue Payroll::PeriodOwnershipFence::PeriodOwnedByNative => e
-          writer_result = e.code
         end
+
+        # The writer must be provably blocked on the advisory lock, not merely unscheduled.
+        expect(wait_until { writer_waiting_on_fence_lock? || !writer.alive? }).to be(true)
+        expect(writer_waiting_on_fence_lock?).to be(true)
+        expect(writer_result).to be_nil
+
+        # Commit activation; writer unblocks, reads FOR SHARE, and is refused!
+        proceed << :commit
+        expect(activator.join(10)).not_to be_nil
+        expect(writer.join(10)).not_to be_nil
+
+        expect(writer_result).to eq("period_owned_by_native_timekeeping")
+      ensure
+        # Release and join both workers before the database cleanup runs.
+        proceed << :commit
+        [ activator, writer ].compact.each { |thread| thread.join(10) || thread.kill }
       end
-
-      # Give writer thread time to block on pg_advisory_xact_lock_shared
-      sleep 0.1
-      expect(writer_result).to be_nil
-
-      # Commit activation; writer unblocks, reads FOR SHARE, and is refused!
-      proceed << :commit
-      activator.join
-      writer.join
-
-      expect(writer_result).to eq("period_owned_by_native_timekeeping")
     end
   end
 
@@ -872,7 +1150,21 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect { described_class.acquire_exclusive_lock! }
         .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
 
+      # A requested lock is validated before any early return for missing dates.
+      expect { described_class.require_period_writable!(start_date: effective_on, lock: :share) }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.require_work_dates_writable!(work_dates: [], lock: :share) }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.require_work_date_writable!(work_date: nil, lock: "FOR SHARE") }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.work_date_fenced?(work_date: nil, lock: "FOR SHARE") }
+        .to raise_error(Payroll::PeriodOwnershipFence::LockOutsideTransactionError)
+      expect { described_class.require_work_date_writable!(work_date: effective_on, lock: :exclusive) }
+        .to raise_error(ArgumentError, /Unsupported/)
+
       # Read-only call sites passing lock: nil succeed cleanly outside a transaction
+      expect(described_class.require_period_writable!(start_date: effective_on, lock: nil)).to be_nil
+      expect(described_class.require_work_dates_writable!(work_dates: [], lock: nil)).to be_nil
       expect(described_class.fence_for(lock: nil)).to be_nil
       expect(described_class.work_date_fenced?(work_date: effective_on, lock: nil)).to be(false)
     end

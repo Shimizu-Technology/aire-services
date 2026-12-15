@@ -109,6 +109,7 @@ module Payroll
         validate_release_binding!(release, fence)
         native_fenced_at = parse_time!(release["native_fenced_at"], "native_fenced_at", now)
         released_at = parse_time!(release["released_at"], "released_at", now)
+        validate_release_order!(native_fenced_at, released_at)
         validate_native_fenced!(release)
         validate_native_in_flight!(release)
         verify_release_integrity!(release, env: env)
@@ -174,6 +175,17 @@ module Payroll
           "external_release_mismatch",
           "The external release does not match AIRE's active period ownership fence.",
           details: { mismatched: mismatched }
+        )
+      end
+
+      # The signature binds both timestamps but not their order; a release cannot
+      # take effect before Payroll reports its native writer was fenced.
+      def validate_release_order!(native_fenced_at, released_at)
+        return if released_at >= native_fenced_at
+
+        raise Error.new(
+          "external_release_invalid",
+          "The external release's released_at cannot precede its native_fenced_at."
         )
       end
 

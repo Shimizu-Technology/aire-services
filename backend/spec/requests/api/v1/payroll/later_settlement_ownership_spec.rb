@@ -1,14 +1,22 @@
 # frozen_string_literal: true
 
 require "rails_helper"
+require_relative "../../../../support/database_clock_helpers"
 
 RSpec.describe "Late manual lock respects later settlement ownership", type: :request do
   include ActiveSupport::Testing::TimeHelpers
+  include DatabaseClockHelpers
 
   let(:guam) { ActiveSupport::TimeZone["Pacific/Guam"] }
   let(:actor) { create(:user, :admin) }
   let(:employee) { create(:user, :employee) }
   let(:category) { create(:time_category) }
+
+  # The successor cutoff below is a fixed Guam instant, so pin both clocks to
+  # a date before it. Ruby travel_to alone leaves PostgreSQL revision
+  # timestamps on the real date, which excludes the fixture's hours from the
+  # successor's payable cutoff once that real date has passed.
+  around { |example| with_shifted_database_clock(ActiveSupport::TimeZone["Pacific/Guam"].local(2026, 11, 6, 18)) { example.run } }
 
   around do |example|
     previous = ENV["PAYROLL_SHARED_SECRET"]

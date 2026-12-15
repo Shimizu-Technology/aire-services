@@ -56,8 +56,14 @@ module Payroll
           .pluck(:id)
       end
 
+      # The finalizer worker only picks up scheduled-lock periods (PayrollCalendarPeriod.due_at),
+      # so a manual-lock period never counts, whatever its status. Eligible periods count
+      # even before their cutoff is due.
       def pending_finalizers_count(effective_on)
-        PayrollCalendarPeriod.where(status: %w[scheduled failed]).where("end_date >= ?", effective_on).count
+        PayrollCalendarPeriod.scheduled_locks
+          .where(status: %w[scheduled failed])
+          .where("end_date >= ?", effective_on)
+          .count
       end
 
       # Finalized regular batches covering >= effective_on that have not reached a
@@ -90,6 +96,20 @@ module Payroll
           .where("end_date >= ?", effective_on)
       end
 
+      # Outbound finalized-batch events on post-boundary periods that a worker may
+      # still be sending. A claim commits before its HTTP call and nothing records
+      # the claim as resolved until the send finishes, so activation cannot tell a
+      # claim that is about to send from one that already did. A delivery attempt
+      # inside the claim window is therefore treated as possibly outstanding.
+      def outbox_sends_possibly_outstanding_count(effective_on, now: Time.current)
+        PayrollOutboxEvent
+          .joins(:payroll_calendar_period)
+          .where(delivery_status: %w[pending failed])
+          .where("payroll_calendar_periods.end_date >= ?", effective_on)
+          .where("payroll_outbox_events.last_delivery_attempt_at > ?", now - OutboxDispatcher::CLAIM_TIMEOUT)
+          .count
+      end
+
       # Pending or deferred LockControl cutoff-change requests on post-boundary
       # calendar periods that Cornerstone has not yet republished.
       def undelivered_calendar_publications_count(effective_on, now: Time.current)
@@ -104,13 +124,43 @@ module Payroll
           pending = state[:pending_change]
           next true if pending && pending[:state] == "pending"
 
-          recent = AuditLog
-            .where(action: LockControl::REQUESTED, auditable: period)
-            .where("occurred_at > ?", now - 1.minute)
-            .order(occurred_at: :desc, id: :desc)
-            .first
-          recent&.outcome == "deferred"
+          deferred_request_unresolved?(period, now: now)
         end
+      end
+
+      # A deferred request (AIRE could not confirm Cornerstone's answer) may still
+      # be published after the duplicate-request guard in LockControl#request! has
+      # lapsed, so it stays undelivered until a publication or rejection arrives or
+      # its requested time passes.
+      def deferred_request_unresolved?(period, now:)
+        request = AuditLog
+          .where(action: LockControl::REQUESTED, outcome: "deferred", auditable: period)
+          .order(occurred_at: :desc, id: :desc)
+          .first
+        return false unless request
+        return false if deferred_request_expired?(period, request, now: now)
+
+        published = PayrollCalendarPeriodRevision
+          .where(payroll_calendar_period_id: period.id)
+          .where("created_at > ?", request.occurred_at)
+          .exists?
+        rejected = AuditLog
+          .where(action: LockControl::REJECTED, auditable: period)
+          .where("occurred_at > ?", request.occurred_at)
+          .exists?
+        !(published || rejected)
+      end
+
+      def deferred_request_expired?(period, request, now:)
+        metadata = request.metadata || {}
+        deadline = case metadata["requested_action"]
+        when "lock_now" then request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE
+        when "change" then Time.iso8601(metadata["requested_cutoff_at"].to_s)
+        else period.default_cutoff_at
+        end
+        deadline <= now
+      rescue ArgumentError
+        period.cutoff_at <= now
       end
     end
   end
