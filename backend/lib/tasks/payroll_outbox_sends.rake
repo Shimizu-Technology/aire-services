@@ -9,11 +9,12 @@ namespace :payroll do
       puts JSON.pretty_generate(attempts)
     end
 
-    desc "Reconcile one outbox send attempt that cannot end on its own (EVENT_ID, ATTEMPT, ACTOR email, REASON required)"
+    desc "Reconcile one outbox send attempt that cannot end on its own (NATIVE_EFFECTIVE_ON, EVENT_ID, ATTEMPT, ACTOR email, REASON required)"
     task reconcile: :environment do
       actor = User.where("LOWER(email) = ?", ENV.fetch("ACTOR").strip.downcase).first!
       entry = Payroll::OutboxSendReconciliation.reconcile!(
-        event_id: ENV.fetch("EVENT_ID"), attempt: ENV.fetch("ATTEMPT"), actor: actor, reason: ENV.fetch("REASON")
+        event_id: ENV.fetch("EVENT_ID"), attempt: ENV.fetch("ATTEMPT"), actor: actor, reason: ENV.fetch("REASON"),
+        native_effective_on: ENV.fetch("NATIVE_EFFECTIVE_ON")
       )
       puts "Reconciled attempt #{entry.metadata['attempt']} of #{entry.metadata['event_id']} (audit log #{entry.id})"
     end

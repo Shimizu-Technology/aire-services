@@ -77,6 +77,12 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     SQL
   end
 
+  # A second database session with the exact parameters Rails connected with (host, port, user,
+  # password), so it works over the local socket and over TCP in CI.
+  def separate_pg_session
+    PG.connect(ActiveRecord::Base.connection.raw_connection.conninfo_hash.reject { |_key, value| value.nil? || value == "" })
+  end
+
   def wait_until(timeout: 5)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
     until yield
@@ -1187,28 +1193,47 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
       end
 
-      it "never treats an out-of-range or malformed rejected schedule_version as evidence, on either lookup" do
+      # Same cutoff and source as the request: only the version makes these rows invalid evidence.
+      def reject_out_of_range(period)
+        [ 2_147_483_648, 9_999_999_999, "999999999999999999", "99999999999999999999999", 0, -1, "abc", "" ].each do |bad|
+          reject(period, version: bad, cutoff_at: requested_at, cutoff_source: "override")
+        end
+      end
+
+      it "bounds schedule versions to what the publisher accepts" do
+        expect(Payroll::LockControl.safe_version(1)).to eq(1)
+        expect(Payroll::LockControl.safe_version(2_147_483_647)).to eq(2_147_483_647)
+        [ 2_147_483_648, 9_999_999_999, 0, -1, "abc", "", nil ].each { |bad| expect(Payroll::LockControl.safe_version(bad)).to be_nil, bad.inspect }
+      end
+
+      it "never treats an out-of-range or malformed rejected schedule_version as evidence for an unconfirmed request (Inventory)" do
         period = period_after_boundary
         attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
-        # A succeeded request the pending-change lookup reads, for the same cutoff.
+        reject_out_of_range(period)
+
+        # No succeeded request exists, so LockControl has no pending change: the count comes from the
+        # unconfirmed-request lookup alone.
+        expect(Payroll::LockControl.new(period: period, now: now).state[:pending_change]).to be_nil
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+        # Control: a valid newer version with the same cutoff and source is still evidence.
+        reject(period, version: 2, cutoff_at: requested_at, cutoff_source: "override")
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "never treats an out-of-range or malformed rejected schedule_version as evidence for a pending change (LockControl)" do
+        period = period_after_boundary
         AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
           outcome: "succeeded", occurred_at: now - 20.minutes,
           metadata: { requested_action: "change", cornerstone_schedule_version: period.schedule_version + 1,
                       cornerstone_cutoff_at: requested_at })
-        # Same cutoff and source as the request: only the version makes these rows invalid evidence.
-        [ 2_147_483_648, 9_999_999_999, "999999999999999999", "99999999999999999999999", 0, -1, "abc", "" ].each do |bad|
-          reject(period, version: bad, cutoff_at: requested_at, cutoff_source: "override")
-        end
+        reject_out_of_range(period)
 
-        expect(Payroll::LockControl.safe_version(2_147_483_647)).to eq(2_147_483_647)
-        expect(Payroll::LockControl.safe_version(2_147_483_648)).to be_nil
-        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
         expect { Payroll::LockControl.new(period: period, now: now).state }.not_to raise_error
         expect(Payroll::LockControl.new(period: period, now: now).state.dig(:pending_change, :state)).to eq("pending")
 
-        # Control: a valid newer version with the same cutoff and source is still evidence for both.
-        reject(period, version: 2, cutoff_at: requested_at, cutoff_source: "override")
-        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+        # Control: a valid newer version with the same cutoff and source is still evidence.
+        reject(period, version: period.schedule_version + 1, cutoff_at: requested_at, cutoff_source: "override")
         expect(Payroll::LockControl.new(period: period, now: now).state.dig(:pending_change, :state)).to eq("rejected")
       end
 
@@ -1399,8 +1424,10 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         describe "operator reconciliation" do
           let(:reconciliation) { Payroll::OutboxSendReconciliation }
 
-          def reconcile!(attempt: 1, actor: admin, reason: "Cornerstone has no receipt for this event; worker host was replaced", at: Time.current + 1.hour)
-            reconciliation.reconcile!(event_id: event.event_id, attempt: attempt, actor: actor, reason: reason, now: at)
+          def reconcile!(attempt: 1, actor: admin, reason: "Cornerstone has no receipt for this event; worker host was replaced",
+                         at: Time.current + 1.hour, target: event, native_effective_on: effective_on)
+            reconciliation.reconcile!(event_id: target.event_id, attempt: attempt, actor: actor, reason: reason,
+                                      native_effective_on: native_effective_on, now: at)
           end
 
           before do
@@ -1418,6 +1445,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
             entry = reconcile!
             expect(entry).to have_attributes(action: Payroll::OutboxDispatcher::SEND_RESOLVED, user_id: admin.id, actor_kind: "user", source: "admin")
             expect(entry.metadata).to include("attempt" => 1, "resolution" => "reconciled", "prior_resolution" => "ambiguous",
+                                              "native_effective_on" => effective_on.iso8601,
                                               "reason" => a_string_including("no receipt"))
             expect(later_count).to eq(0)
             expect(reconciliation.outstanding(native_effective_on: effective_on)).to be_empty
@@ -1434,12 +1462,33 @@ RSpec.describe Payroll::PeriodOwnershipFence do
             expect { reconcile!(attempt: 2) }.to raise_error(error, /no unresolved send_started/) # the 422 resolved itself
             expect { reconcile!(attempt: 9) }.to raise_error(error, /no unresolved send_started/)
             expect { reconcile!(at: Time.current + 1.minute) }.to raise_error(error, /may still be sending/)
+            expect { reconcile!(native_effective_on: nil) }.to raise_error(error, /native_effective_on must be an ISO date/)
+            expect { reconcile!(native_effective_on: "2026-13-01") }.to raise_error(error, /native_effective_on must be an ISO date/)
+            expect(later_count).to eq(1)
+          end
+
+          it "refuses a pre-boundary attempt and appends no audit row" do
+            pre_boundary = period_after_boundary(external_id: "dec-a", start_date: "2026-12-01", end_date: "2026-12-15",
+              pay_date: "2026-12-31", cutoff_at: guam.local(2026, 12, 24, 17))
+            pre_event = PayrollOutboxEvent.create!(payroll_calendar_period: pre_boundary, event_type: "payroll_batch.finalized",
+              occurred_at: now, payload: { event_type: "payroll_batch.finalized" })
+            # An unresolved attempt on a period that ends before the boundary (activation never counts it).
+            AuditLog.record!(action: Payroll::OutboxDispatcher::SEND_STARTED, actor: nil, actor_kind: "system", source: "system",
+              event_category: "integration", auditable: pre_event, occurred_at: Time.current - 1.hour,
+              metadata: { event_id: pre_event.event_id, attempt: 1 })
+            error = Payroll::OutboxSendReconciliation::Error
+
+            audit_rows = AuditLog.count
+            expect { reconcile!(target: pre_event) }.to raise_error(error, /on or after #{effective_on.iso8601}/)
+            # The same rule against the boundary: an event whose period ends before a later effective date is refused too.
+            expect { reconcile!(native_effective_on: Date.new(2027, 1, 1)) }.to raise_error(error, /on or after 2027-01-01/)
+            expect(AuditLog.count).to eq(audit_rows)
             expect(later_count).to eq(1)
           end
 
           it "refuses while a worker holds the send lock" do
             # A separate session: transactional examples share one connection across threads.
-            worker = PG.connect(dbname: ActiveRecord::Base.connection.current_database)
+            worker = separate_pg_session
             worker.exec("SELECT pg_advisory_lock_shared(#{described_class::SEND_LOCK_KEY})")
 
             expect { reconcile! }.to raise_error(Payroll::OutboxSendReconciliation::Error, /send is in progress/)
@@ -1733,9 +1782,11 @@ RSpec.describe Payroll::PeriodOwnershipFence do
           payload: { event_type: "payroll_batch.finalized" })
       end
 
-      def run_worker(dispatcher, results)
+      def run_worker(dispatcher, results, query_cache: false)
         Thread.new do
-          ActiveRecord::Base.connection_pool.with_connection { results << dispatcher.call }
+          ActiveRecord::Base.connection_pool.with_connection do
+            results << (query_cache ? ActiveRecord::Base.cache { dispatcher.call } : dispatcher.call)
+          end
         rescue StandardError => e
           results << e
         end
@@ -1866,7 +1917,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         allow(dispatcher).to receive(:record_send_started!).and_wrap_original do |original, *args|
           original.call(*args).tap { ActiveRecord::Base.connection.reconnect! }
         end
-        worker = run_worker(dispatcher, results)
+        worker = run_worker(dispatcher, results, query_cache: true)
 
         begin
           expect(results.pop(timeout: 10)).to include(status: "failed", error: a_string_including("send lock"))
@@ -1877,6 +1928,36 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(sent.size).to eq(0)
         expect(ledger_actions).to eq(%w[send_started send_resolved:not_sent])
         expect(Payroll::PeriodOwnershipFence::Inventory.outbox_sends_possibly_outstanding_count(jan_effective_on, now: now + 10.minutes)).to eq(0)
+      end
+
+      it "checks the lock against PostgreSQL, not the query cache, before the HTTP call" do
+        results = Queue.new
+        lock_checks = Queue.new
+        client = ->(*_args) { sent << :request; Struct.new(:code).new("200") }
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:record_send_started!).and_wrap_original do |original, *args|
+          original.call(*args).tap do
+            # The lock is lost while the session stays the same, so only a fresh read of pg_locks can tell.
+            connection = ActiveRecord::Base.connection
+            connection.uncached { connection.select_value("SELECT pg_advisory_unlock_shared(#{described_class::SEND_LOCK_KEY})") }
+          end
+        end
+        subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
+          lock_checks << payload.fetch(:cached, false) if payload[:sql].to_s.include?("FROM pg_locks")
+        end
+        worker = run_worker(dispatcher, results, query_cache: true)
+
+        begin
+          expect(results.pop(timeout: 10)).to include(status: "failed", error: a_string_including("send lock"))
+        ensure
+          ActiveSupport::Notifications.unsubscribe(subscriber)
+          stop(worker)
+        end
+
+        checks = Array.new(lock_checks.size) { lock_checks.pop }
+        expect(checks).to eq([ false, false ]) # both ownership checks reached PostgreSQL
+        expect(sent.size).to eq(0)
+        expect(ledger_actions).to eq(%w[send_started send_resolved:not_sent])
       end
 
       it "keeps refusing while an earlier attempt may still send, even after a retry delivers the event, until that attempt resolves" do

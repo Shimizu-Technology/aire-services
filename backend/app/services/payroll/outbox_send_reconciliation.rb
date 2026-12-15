@@ -7,7 +7,8 @@ module Payroll
   # attempt however old it is (PeriodOwnershipFence::Inventory), so only this audited step clears it.
   #
   # It never clears a live attempt: it refuses while any worker holds the send lock, and for attempts
-  # that started less than MIN_AGE ago. The operator states why the attempt cannot still reach
+  # that started less than MIN_AGE ago. It only clears attempts activation counts for the given
+  # native_effective_on (the inventory's own post-boundary predicate); anything else is refused. The operator states why the attempt cannot still reach
   # Cornerstone Payroll (normally after checking Cornerstone's receipt log for the event id).
   # Runbook: docs/PAYROLL_PERIOD_OWNERSHIP_FENCE.md, "Reconciling an outbox send attempt".
   class OutboxSendReconciliation
@@ -23,7 +24,8 @@ module Payroll
           .reorder("started.occurred_at, started.id").map { |row| describe(row) }
       end
 
-      def reconcile!(event_id:, attempt:, actor:, reason:, now: Time.current)
+      def reconcile!(event_id:, attempt:, actor:, reason:, native_effective_on:, now: Time.current)
+        effective_on = parse_effective_on(native_effective_on)
         reason = reason.to_s.strip
         raise Error, "A reason is required" if reason.blank?
         raise Error, "The reason must be #{REASON_MAX} characters or fewer" if reason.length > REASON_MAX
@@ -38,8 +40,11 @@ module Payroll
           # A worker that still has its database session holds this lock for its whole send.
           raise Error, "An outbox send is in progress; try again once it finishes" unless PeriodOwnershipFence.try_exclusive_send_lock!
 
-          started = unresolved_started(event, attempt_number)
-          raise Error, "Attempt #{attempt_number} of #{event.event_id} has no unresolved send_started record" unless started
+          started = unresolved_started(event, attempt_number, effective_on)
+          unless started
+            raise Error, "Attempt #{attempt_number} of #{event.event_id} has no unresolved send_started record " \
+                         "for a pay period ending on or after #{effective_on.iso8601}"
+          end
           if started.occurred_at > now - MIN_AGE
             raise Error, "Attempt #{attempt_number} started less than #{MIN_AGE.inspect} ago and may still be sending"
           end
@@ -49,6 +54,7 @@ module Payroll
             event_category: "integration", auditable: event, occurred_at: now,
             metadata: {
               event_id: event.event_id, attempt: started.metadata["attempt"], resolution: "reconciled", reason: reason,
+              native_effective_on: effective_on.iso8601,
               send_started_audit_log_id: started.id, send_started_at: started.occurred_at.iso8601(6),
               prior_resolution: prior_resolution(event, started), delivery_status: event.delivery_status
             }.compact
@@ -58,14 +64,21 @@ module Payroll
 
       private
 
-      def unresolved_started(event, attempt_number)
-        AuditLog.from("audit_logs started")
+      # The same scope activation counts (post-boundary event, attempt unresolved), narrowed to this attempt.
+      def unresolved_started(event, attempt_number, effective_on)
+        PeriodOwnershipFence::Inventory.unresolved_send_attempts(effective_on)
           .where("started.auditable_id = ?", event.id)
           .where("started.metadata->>'attempt' = ?", attempt_number.to_s)
-          .where(PeriodOwnershipFence::Inventory::UNRESOLVED_SEND_STARTED_SQL, **PeriodOwnershipFence::Inventory.unresolved_send_started_binds)
-          .select("started.*")
-          .order("started.id")
+          .reorder("started.id")
           .first
+      end
+
+      def parse_effective_on(value)
+        return value if value.instance_of?(Date)
+
+        Date.iso8601(value.to_s)
+      rescue ArgumentError, TypeError
+        raise Error, "native_effective_on must be an ISO date (YYYY-MM-DD)"
       end
 
       def prior_resolution(event, started)

@@ -187,8 +187,11 @@ module Payroll
 
       ActiveRecord::Base.connection_pool.with_connection do |connection|
         begin
-          # One statement, so the PID is the session that was granted the lock.
-          @send_lock_pid = connection.select_value("SELECT pg_backend_pid() FROM pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY}) AS locked")
+          # One statement, so the PID is the session that was granted the lock. Lock statements bypass the
+          # query cache (here, in verify_send_lock! and release_send_lock!): each must reach PostgreSQL.
+          @send_lock_pid = connection.uncached do
+            connection.select_value("SELECT pg_backend_pid() FROM pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY}) AS locked")
+          end
           yield(connection)
         ensure
           release_send_lock!(connection)
@@ -199,7 +202,7 @@ module Payroll
     # Raises SendLockLost unless this connection is still the session that took the send lock and that
     # session still holds it. A silent reconnect (Rails retries BEGIN and some reads) changes the backend.
     def verify_send_lock!(connection)
-      pid, held = connection.select_rows(<<~SQL.squish).first
+      pid, held = connection.uncached { connection.select_rows(<<~SQL.squish).first }
         SELECT pg_backend_pid(), EXISTS (
           SELECT 1 FROM pg_locks
           WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted AND mode = 'ShareLock'
@@ -215,7 +218,7 @@ module Payroll
     # Unlock on the same connection. If it cannot be confirmed (the call raised, or the server says this
     # session did not hold the lock) the connection is discarded, so a stray lock can never outlive it.
     def release_send_lock!(connection)
-      released = connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+      released = connection.uncached { connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})") }
       discard_connection(connection) unless released == true
     rescue StandardError
       discard_connection(connection)
