@@ -64,7 +64,7 @@ module Api
 
         def record_rejection(message)
           ::Payroll::LockControl.record_rejection!(external_pay_period_id: params[:id], schedule_version: params[:schedule_version],
-            publication_id: params[:publication_id], error: message)
+            publication_id: params[:publication_id], error: message, cutoff_at: params[:cutoff_at], cutoff_source: params[:cutoff_source])
         end
 
         def find_period

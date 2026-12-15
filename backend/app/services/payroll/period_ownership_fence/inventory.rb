@@ -134,21 +134,26 @@ module Payroll
       end
 
       # Requests whose outcome AIRE never confirmed: every deferred one (Cornerstone's answer
-      # was not seen), and every ATTEMPTED record with no outcome row after it (the request is
-      # in flight, or the process died before recording one). Each is judged on its own, so a
-      # newer request that has expired cannot hide an older one that is still live.
+      # was not seen), and every ATTEMPTED record whose own outcome row was never recorded (the
+      # request is in flight, or the process died before recording one). An attempt is answered
+      # only by an outcome carrying its exact request_id, never by another request's outcome.
+      # Attempts and outcomes come from ONE statement so a single read cannot straddle a commit.
+      # Each request is judged on its own: a newer expired request cannot hide an older live one.
       def unconfirmed_requests(period)
-        deferred = AuditLog.where(action: LockControl::REQUESTED, outcome: "deferred", auditable: period).to_a
-        outcomes = AuditLog.where(action: LockControl::REQUESTED, auditable: period).pluck(:occurred_at)
-        attempts = AuditLog.where(action: LockControl::ATTEMPTED, auditable: period).to_a
-          .reject { |attempt| outcomes.any? { |recorded| recorded >= attempt.occurred_at } }
-        deferred + attempts
+        rows = AuditLog.where(action: [ LockControl::ATTEMPTED, LockControl::REQUESTED ], auditable: period).to_a
+        outcomes, attempts = rows.partition { |row| row.action == LockControl::REQUESTED }
+        answered = outcomes.filter_map { |row| request_id_of(row) }.to_set
+        unanswered = attempts.reject { |attempt| (id = request_id_of(attempt)) && answered.include?(id) }
+        outcomes.select { |row| row.outcome == "deferred" } + unanswered
       end
 
-      # Stays undelivered until Cornerstone's publication or rejection of that request arrives, or its
-      # requested time passes. A publication or rejection resolves it only if it is newer than the
-      # schedule version the request was made against; rows written before that version was
-      # recorded fall back to "anything after the request".
+      def request_id_of(row)
+        row.metadata.is_a?(Hash) ? row.metadata["request_id"].presence : nil
+      end
+
+      # Stays undelivered until Cornerstone publishes, or rejects a publication, that answers THIS
+      # request (see publication_answers?), or its requested time passes. A publication or rejection
+      # for anything else on the same period, including a newer schedule version, does not clear it.
       def unconfirmed_request_unresolved?(period, request, now:)
         return false if deferred_request_expired?(period, request, now: now)
 
@@ -162,7 +167,26 @@ module Payroll
           .where("occurred_at > ?", request.occurred_at)
         rejections = rejections.where("(metadata->>'schedule_version')::integer > ?", requested_against.to_i) if requested_against
 
-        !(revisions.exists? || rejections.exists?)
+        answered = revisions.any? { |revision| publication_answers?(period, request, revision.payload["cutoff_at"], revision.payload["cutoff_source"]) } ||
+          rejections.any? { |row| publication_answers?(period, request, row.metadata["cutoff_at"], row.metadata["cutoff_source"]) }
+        !answered
+      end
+
+      # Whether a publication (or a refused publication) asked for what this request asked for:
+      # the same cutoff for a change, a cutoff at the moment of a lock-now, the policy cutoff for a
+      # reset. Anything that cannot be matched is treated as unrelated.
+      def publication_answers?(period, request, cutoff_at, cutoff_source)
+        metadata = request.metadata || {}
+        published = Time.iso8601(cutoff_at.to_s)
+        case metadata["requested_action"]
+        when "change" then published.to_i == Time.iso8601(metadata["requested_cutoff_at"].to_s).to_i
+        when "lock_now"
+          published.between?(request.occurred_at - 1.minute, request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE)
+        when "reset" then cutoff_source.to_s == "policy" && published.to_i == period.default_cutoff_at.to_i
+        else false
+        end
+      rescue ArgumentError, TypeError
+        false
       end
 
       def deferred_request_expired?(period, request, now:)

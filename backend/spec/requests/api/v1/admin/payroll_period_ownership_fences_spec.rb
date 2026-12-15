@@ -139,6 +139,24 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
       expect(PayrollPeriodOwnershipFence.count).to eq(0)
     end
 
+    it "refuses an explicit null or non-boolean account_for_in_flight, and treats an omitted key as false" do
+      ENV["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"] = "true"
+
+      [ nil, "disabled", "true", 1 ].each do |bad|
+        post "/api/v1/admin/payroll_period_ownership_fence/activate",
+             params: { request_id: SecureRandom.uuid, reason: "Typed", account_for_in_flight: bad, external_fence_request: fence_request },
+             headers: auth_headers(admin), as: :json
+        expect(response).to have_http_status(:unprocessable_entity), bad.inspect
+        expect(json["code"]).to eq("invalid_fence_request")
+      end
+      expect(PayrollPeriodOwnershipFenceEvent.count).to eq(0)
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: { request_id: SecureRandom.uuid, reason: "Omitted", external_fence_request: fence_request },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:created)
+    end
+
     it "applies the same precreated_drafts range to inventory and activation" do
       ENV["PAYROLL_PERIOD_OWNERSHIP_FENCE_ENABLED"] = "true"
 

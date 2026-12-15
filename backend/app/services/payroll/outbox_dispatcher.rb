@@ -72,11 +72,15 @@ module Payroll
 
     attr_reader :event_id, :now, :env, :client
 
-    def initialize(event_id:, now: Time.current, env: ENV, client: nil)
+    # `now` is the clock as of construction (production passes Time.current); `monotonic_clock` lets
+    # a spec move time between construction, the claim and the send without touching wall clocks.
+    def initialize(event_id:, now: Time.current, env: ENV, client: nil, monotonic_clock: nil)
       @event_id = event_id
       @now = now
       @env = env
       @client = client || method(:post_event)
+      @monotonic_clock = monotonic_clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      @constructed_at_monotonic = @monotonic_clock.call
     end
 
     def call
@@ -84,7 +88,7 @@ module Payroll
       return { event_id: event_id, status: "quarantined" } if StagingQuarantine.suppressed?("payroll_outbox_events", event_id)
       event = claim_event!
       return event if event.is_a?(Hash)
-      return claim_expired_result(event) if monotonic_now - @claimed_at_monotonic > MAX_CLAIM_AGE_BEFORE_SEND
+      return claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
 
       response = client.call(endpoint_uri, event.payload, request_headers(event))
       status = Integer(response.code)
@@ -107,30 +111,37 @@ module Payroll
         if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
           return { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
         end
-        return { event_id: event.event_id, status: "skipped" } unless due?(event)
+        # Read under the event lock, not at construction: a worker that waited for this lock must
+        # not persist a claim that is already old. This persisted value is what fence activation
+        # reads, and the send deadline below is measured from this same instant.
+        claimed_at = current_time
+        return { event_id: event.event_id, status: "skipped" } unless due?(event, at: claimed_at)
 
         event.update!(
           delivery_attempts: event.delivery_attempts + 1,
-          last_delivery_attempt_at: now,
-          next_delivery_attempt_at: now + CLAIM_TIMEOUT,
+          last_delivery_attempt_at: claimed_at,
+          next_delivery_attempt_at: claimed_at + CLAIM_TIMEOUT,
           delivery_enqueued_until: nil
         )
         @attempt_claimed = true
-        @claimed_at_monotonic = monotonic_now
+        @claimed_at = event.last_delivery_attempt_at
         event
       end
     end
 
+    # `now` advanced by the time this worker has existed: a worker that waited (queue, event lock)
+    # before claiming persists the instant it actually claimed, not the instant it was built.
+    def current_time
+      now + (@monotonic_clock.call - @constructed_at_monotonic)
+    end
+
     # The worker stalled between claiming and sending. The claim stays recorded (the retry
-    # backoff is the claim timeout), but nothing is sent: fence activation has already stopped
-    # counting a claim this old as possibly outstanding.
+    # backoff is the claim timeout), but nothing is sent: once the persisted claim is older than
+    # MAX_CLAIM_AGE_BEFORE_SEND no send can still finish inside CLAIM_TIMEOUT, which is when fence
+    # activation stops counting the claim as possibly outstanding.
     def claim_expired_result(event)
       @attempt_claimed = false
       { event_id: event.event_id, status: "claim_expired" }
-    end
-
-    def monotonic_now
-      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     def record_delivery!(status)
@@ -151,9 +162,9 @@ module Payroll
       end
     end
 
-    def due?(event)
+    def due?(event, at: now)
       event.delivery_status.in?(%w[pending failed]) &&
-        (event.next_delivery_attempt_at.nil? || event.next_delivery_attempt_at <= now)
+        (event.next_delivery_attempt_at.nil? || event.next_delivery_attempt_at <= at)
     end
 
     def endpoint_uri

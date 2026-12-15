@@ -745,10 +745,10 @@ module Payroll
         raise Error.new("invalid_reason", "reason must be between 1 and 500 characters.")
       end
 
-      # Only a JSON boolean (or omission) accounts for in-flight work. Rails' boolean cast would
+      # Only a JSON boolean accounts for in-flight work (an omitted key is `false` at the controller;
+      # an explicit null is refused). Rails' boolean cast would
       # turn an unrecognized string such as "disabled" into true and silently confirm accounting.
       def parse_account_flag!(value)
-        return false if value.nil?
         return value if value == true || value == false
 
         raise Error.new("invalid_fence_request", "account_for_in_flight must be true or false.")

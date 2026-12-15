@@ -48,7 +48,7 @@ module Api
             request_id: input["request_id"],
             reason: input["reason"],
             external_fence_request: fence_request,
-            account_for_in_flight: input["account_for_in_flight"],
+            account_for_in_flight: input.key?("account_for_in_flight") ? input["account_for_in_flight"] : false,
             precreated_drafts: input["precreated_drafts"]
           )
           respond_with_result(result, created: true)
