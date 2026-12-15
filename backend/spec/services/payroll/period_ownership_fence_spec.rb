@@ -1023,11 +1023,11 @@ RSpec.describe Payroll::PeriodOwnershipFence do
 
       requested = (now + 3.days).iso8601
       PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 2, publication_id: SecureRandom.uuid,
-        request_checksum: Digest::SHA256.hexdigest("v2"), published_at: now, payload: { "cutoff_at" => (now + 4.days).iso8601 })
+        request_checksum: Digest::SHA256.hexdigest("v2"), published_at: now, payload: { "cutoff_at" => (now + 4.days).iso8601, "cutoff_source" => "override" })
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1) # unrelated publication
 
       PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 3, publication_id: SecureRandom.uuid,
-        request_checksum: Digest::SHA256.hexdigest("v3"), published_at: now, payload: { "cutoff_at" => requested })
+        request_checksum: Digest::SHA256.hexdigest("v3"), published_at: now, payload: { "cutoff_at" => requested, "cutoff_source" => "override" })
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
     end
 
@@ -1040,7 +1040,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1) # rejection names no target
       AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: rejected,
         event_category: "payroll", outcome: "failed", occurred_at: now - 4.minutes,
-        metadata: { schedule_version: 2, error: "too close", cutoff_at: (now + 3.days).iso8601 })
+        metadata: { schedule_version: 2, error: "too close", cutoff_at: (now + 3.days).iso8601, cutoff_source: "override" })
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
 
       expired = period_after_boundary(external_id: "jan-a", start_date: "2027-01-01", end_date: "2027-01-15",
@@ -1061,16 +1061,16 @@ RSpec.describe Payroll::PeriodOwnershipFence do
           outcome: outcome, occurred_at: occurred_at, metadata: { requested_action: "change", request_id: request_id }.compact)
       end
 
-      def publish(period, version:, cutoff_at:, cutoff_source: "policy")
+      def publish(period, version:, cutoff_at:, cutoff_source: "override")
         PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: version, publication_id: SecureRandom.uuid,
           request_checksum: Digest::SHA256.hexdigest("v#{version}-#{cutoff_at}"), published_at: now,
-          payload: { "cutoff_at" => cutoff_at, "cutoff_source" => cutoff_source })
+          payload: { "cutoff_at" => cutoff_at, "cutoff_source" => cutoff_source }.compact)
       end
 
-      def reject(period, version:, cutoff_at:)
+      def reject(period, version:, cutoff_at:, cutoff_source: "override")
         AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: period,
           event_category: "payroll", outcome: "failed", occurred_at: now - 5.minutes,
-          metadata: { schedule_version: version, error: "too close", cutoff_at: cutoff_at }.compact)
+          metadata: { schedule_version: version, error: "too close", cutoff_at: cutoff_at, cutoff_source: cutoff_source }.compact)
       end
 
       let(:requested_at) { (now + 3.days).iso8601 }
@@ -1127,6 +1127,29 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
 
         reject(period, version: 2, cutoff_at: requested_at)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "is not cleared by a publication or rejection at the same instant with a policy or missing cutoff_source" do
+        change = period_after_boundary
+        attempt(change, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        lock_now = period_after_boundary(external_id: "jan-a", start_date: "2027-01-01", end_date: "2027-01-15",
+          pay_date: "2027-01-29", cutoff_at: guam.local(2027, 1, 22, 17))
+        attempt(lock_now, occurred_at: now - 10.minutes, requested_action: "lock_now", schedule_version: 1)
+        moment = (now - 9.minutes).iso8601
+
+        [ "policy", nil ].each_with_index do |source, index|
+          version = 2 + index # each publication of a period needs its own version
+          publish(change, version: version, cutoff_at: requested_at, cutoff_source: source)
+          reject(change, version: version, cutoff_at: requested_at, cutoff_source: source)
+          publish(lock_now, version: version, cutoff_at: moment, cutoff_source: source)
+          reject(lock_now, version: version, cutoff_at: moment, cutoff_source: source)
+        end
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(2)
+
+        publish(change, version: 4, cutoff_at: requested_at)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+        reject(lock_now, version: 4, cutoff_at: moment) # an override rejection answers the lock-now
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
       end
 

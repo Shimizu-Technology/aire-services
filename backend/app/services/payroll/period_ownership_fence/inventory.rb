@@ -178,10 +178,13 @@ module Payroll
       def publication_answers?(period, request, cutoff_at, cutoff_source)
         metadata = request.metadata || {}
         published = Time.iso8601(cutoff_at.to_s)
+        # A change and a lock-now both publish an override; a reset publishes the policy cutoff. A publication
+        # (or rejection) with the other source, or none, is unrelated even at the same instant.
         case metadata["requested_action"]
-        when "change" then published.to_i == Time.iso8601(metadata["requested_cutoff_at"].to_s).to_i
+        when "change" then cutoff_source.to_s == "override" && published.to_i == Time.iso8601(metadata["requested_cutoff_at"].to_s).to_i
         when "lock_now"
-          published.between?(request.occurred_at - 1.minute, request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE)
+          cutoff_source.to_s == "override" &&
+            published.between?(request.occurred_at - 1.minute, request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE)
         when "reset" then cutoff_source.to_s == "policy" && published.to_i == period.default_cutoff_at.to_i
         else false
         end
