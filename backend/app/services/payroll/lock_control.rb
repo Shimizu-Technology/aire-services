@@ -19,10 +19,13 @@ module Payroll
 
     class Error < StandardError; end
 
-    # A schedule version read from audit metadata, parsed in Ruby so an out-of-range or malformed
-    # value can never reach a SQL integer cast. nil when it is not a plain integer.
+    # A schedule version from untrusted metadata, or nil unless it is one the publisher could accept
+    # (CalendarPeriodPublisher: a positive PostgreSQL integer), parsed in Ruby so it never reaches a SQL
+    # integer cast. Shared by every lookup that treats a version as resolution evidence (here and
+    # PeriodOwnershipFence::Inventory), so an out-of-range one never counts, including in old rows.
     def self.safe_version(value)
-      Integer(value.to_s, 10)
+      version = Integer(value.to_s, 10)
+      version if version.between?(1, CalendarPeriodPublisher::MAX_SCHEDULE_VERSION)
     rescue ArgumentError, TypeError
       nil
     end

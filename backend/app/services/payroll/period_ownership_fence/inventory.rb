@@ -96,31 +96,53 @@ module Payroll
           .where("end_date >= ?", effective_on)
       end
 
+      # A SEND_STARTED row (aliased `started`) whose attempt may still reach Cornerstone: no SEND_RESOLVED
+      # row for that same attempt number ends it, except an ambiguous one while its event is undelivered.
+      # Rows written before resolutions were recorded carry none; they were all definitive.
+      UNRESOLVED_SEND_STARTED_SQL = <<~SQL.squish
+        started.auditable_type = 'PayrollOutboxEvent' AND started.action = :started
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs resolved
+            JOIN payroll_outbox_events resolved_event ON resolved_event.id = resolved.auditable_id
+            WHERE resolved.auditable_type = 'PayrollOutboxEvent' AND resolved.auditable_id = started.auditable_id
+              AND resolved.action = :resolved AND resolved.metadata->>'attempt' = started.metadata->>'attempt'
+              AND (COALESCE(resolved.metadata->>'resolution', '') <> :ambiguous OR resolved_event.delivery_status = 'delivered')
+          )
+      SQL
+
+      def unresolved_send_started_binds
+        { started: OutboxDispatcher::SEND_STARTED, resolved: OutboxDispatcher::SEND_RESOLVED, ambiguous: OutboxDispatcher::AMBIGUOUS_RESOLUTION }
+      end
+
+      # Unresolved SEND_STARTED rows for post-boundary events, whatever the event's delivery status.
+      def unresolved_send_attempts(effective_on)
+        AuditLog.from("audit_logs started")
+          .joins("JOIN payroll_outbox_events ON payroll_outbox_events.id = started.auditable_id")
+          .joins("JOIN payroll_calendar_periods ON payroll_calendar_periods.id = payroll_outbox_events.payroll_calendar_period_id")
+          .where("payroll_calendar_periods.end_date >= ?", effective_on.to_date)
+          .where(UNRESOLVED_SEND_STARTED_SQL, **unresolved_send_started_binds)
+          .select("started.*")
+      end
+
       # Outbound finalized-batch events on post-boundary periods that a worker may still be sending.
       # Two independent signals, so neither a stale clock nor a lost database session can hide a send:
-      #   * a delivery attempt inside the claim window (a worker has claimed but may not hold the send
-      #     lock yet); and
-      #   * a durable SEND_STARTED record with no matching SEND_RESOLVED, however old. The record is
-      #     committed under the send lock just before the HTTP call, so it survives the worker's database
-      #     session (and its advisory lock) dying, and an HTTP timeout after sending leaves it unresolved
-      #     until a later attempt delivers the event. Only a delivered event, or a definitive refusal or
-      #     pre-send failure of that very attempt, ends it.
+      #   * a pending or failed event with a delivery attempt inside the claim window (a worker has
+      #     claimed but may not hold the send lock yet); and
+      #   * a durable SEND_STARTED record that is not resolved (see UNRESOLVED_SEND_STARTED_SQL), however
+      #     old and whatever the event's status. The record is committed under the send lock just before
+      #     the HTTP call, so it survives the worker's database session (and its advisory lock) dying.
+      #     Another attempt delivering the event does not end it: the paused worker may still send. An
+      #     attempt ends with its own SEND_RESOLVED (an ambiguous one when the event is delivered), or
+      #     when an operator reconciles it (OutboxSendReconciliation).
       def outbox_sends_possibly_outstanding_count(effective_on, now: Time.current)
         PayrollOutboxEvent
           .joins(:payroll_calendar_period)
-          .where(delivery_status: %w[pending failed])
           .where("payroll_calendar_periods.end_date >= ?", effective_on)
-          .where(<<~SQL.squish, cutoff: now - OutboxDispatcher::CLAIM_TIMEOUT, started: OutboxDispatcher::SEND_STARTED, resolved: OutboxDispatcher::SEND_RESOLVED)
-            payroll_outbox_events.last_delivery_attempt_at > :cutoff
+          .where(<<~SQL.squish, cutoff: now - OutboxDispatcher::CLAIM_TIMEOUT, **unresolved_send_started_binds)
+            (payroll_outbox_events.delivery_status IN ('pending', 'failed') AND payroll_outbox_events.last_delivery_attempt_at > :cutoff)
             OR EXISTS (
               SELECT 1 FROM audit_logs started
-              WHERE started.auditable_type = 'PayrollOutboxEvent' AND started.auditable_id = payroll_outbox_events.id
-                AND started.action = :started
-                AND NOT EXISTS (
-                  SELECT 1 FROM audit_logs resolved
-                  WHERE resolved.auditable_type = 'PayrollOutboxEvent' AND resolved.auditable_id = started.auditable_id
-                    AND resolved.action = :resolved AND resolved.metadata->>'attempt' = started.metadata->>'attempt'
-                )
+              WHERE started.auditable_id = payroll_outbox_events.id AND #{UNRESOLVED_SEND_STARTED_SQL}
             )
           SQL
           .count
@@ -179,18 +201,21 @@ module Payroll
         return false if deferred_request_expired?(period, request, now: now)
 
         metadata = request.row.metadata.is_a?(Hash) ? request.row.metadata : {}
-        requested_against = metadata["schedule_version"]
+        recorded_against = metadata["schedule_version"]
+        # A recorded version outside the publisher's bounds cannot be compared, so nothing answers it.
+        requested_against = recorded_against.nil? ? nil : LockControl.safe_version(recorded_against)
+        return true if !recorded_against.nil? && requested_against.nil?
+
         revisions = PayrollCalendarPeriodRevision
           .where(payroll_calendar_period_id: period.id)
           .where("created_at > ?", request.since)
-        revisions = revisions.where("schedule_version > ?", requested_against.to_i) if requested_against
-        # Versions in audit metadata are not trusted: compare in Ruby, never through a SQL integer cast.
+        revisions = revisions.where("schedule_version > ?", requested_against) if requested_against
+        # Versions in audit metadata are not trusted: compare in Ruby, never through a SQL integer cast, and
+        # only versions the publisher could have accepted (LockControl.safe_version) count as evidence.
         rejections = AuditLog.where(action: LockControl::REJECTED, auditable: period).where("occurred_at > ?", request.since).to_a
-        if requested_against
-          rejections.select! do |row|
-            rejected = LockControl.safe_version(row.metadata.is_a?(Hash) ? row.metadata["schedule_version"] : nil)
-            rejected && rejected > requested_against.to_i
-          end
+        rejections.select! do |row|
+          rejected = LockControl.safe_version(row.metadata.is_a?(Hash) ? row.metadata["schedule_version"] : nil)
+          rejected && (requested_against.nil? || rejected > requested_against)
         end
 
         answered = revisions.any? { |revision| publication_answers?(period, request, revision.payload["cutoff_at"], revision.payload["cutoff_source"]) } ||
