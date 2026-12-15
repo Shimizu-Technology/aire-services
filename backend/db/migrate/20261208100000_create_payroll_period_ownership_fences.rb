@@ -90,7 +90,7 @@ class CreatePayrollPeriodOwnershipFences < ActiveRecord::Migration[8.1]
 
       t.check_constraint "event_type IN (#{EVENT_TYPES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_type_check
       t.check_constraint "outcome IN ('applied', 'refused')", name: :payroll_pofe_outcome_check
-      t.check_constraint "(outcome = 'refused' AND refusal_code IS NOT NULL AND char_length(btrim(refusal_code)) > 0) OR (outcome = 'applied' AND refusal_code IS NULL)",
+      t.check_constraint "(outcome = 'refused' AND refusal_code IS NOT NULL AND refusal_code ~ '\\S') OR (outcome = 'applied' AND refusal_code IS NULL)",
         name: :payroll_pofe_refusal_check
       t.check_constraint "from_state IN (#{EVENT_STATES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_from_state_check
       t.check_constraint "to_state IN (#{EVENT_STATES.map { |s| "'#{s}'" }.join(', ')})", name: :payroll_pofe_to_state_check

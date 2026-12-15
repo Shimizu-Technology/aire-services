@@ -42,7 +42,7 @@ module Payroll
         normalized_request_id = validate_request_id!(request_id)
         normalized_reason = validate_reason!(reason)
         parsed_drafts = PeriodOwnershipFence.validate_draft_count!(precreated_drafts)
-        account_flag = ActiveModel::Type::Boolean.new.cast(account_for_in_flight) == true
+        account_flag = parse_account_flag!(account_for_in_flight)
         @request_fingerprint = fingerprint_for(
           "activate", request: raw_hash(external_fence_request),
           account_for_in_flight: account_flag, precreated_drafts: parsed_drafts
@@ -593,6 +593,15 @@ module Payroll
           )
         end
 
+        # Replay contract: the stored event holds only the proof's checksum, never its signature,
+        # so the signed proof is re-derived from the CURRENT fence row (same inputs, same secret,
+        # deterministic) and only while the fence is still fenced at the event's generation.
+        # Rotating the shared secret between the original call and a replay therefore yields a
+        # proof signed with the new secret. Nothing historical is stored or re-signed.
+        # A replay returns the ORIGINAL event with the CURRENT singleton fence. After a later
+        # transition (for example a release after this activation) the two describe different
+        # states by design: `event` is what this request_id did, `fence` is where AIRE is now.
+        # The signed proof is rebuilt only while that same generation is still fenced.
         verification = if step == "activate" && fence&.fenced? && fence.activation_generation == existing.activation_generation
           Proof.build_activation_verification(fence: fence, env: env)
         end
@@ -736,11 +745,21 @@ module Payroll
         raise Error.new("invalid_reason", "reason must be between 1 and 500 characters.")
       end
 
+      # Only a JSON boolean (or omission) accounts for in-flight work. Rails' boolean cast would
+      # turn an unrecognized string such as "disabled" into true and silently confirm accounting.
+      def parse_account_flag!(value)
+        return false if value.nil?
+        return value if value == true || value == false
+
+        raise Error.new("invalid_fence_request", "account_for_in_flight must be true or false.")
+      end
+
       # The submitted operation exactly as received (signature included), so a retry
-      # that changes any signed or accounting input is a different request.
+      # that changes any signed or accounting input is a different request. A non-hash value
+      # keeps its own type: `false`, `nil` and `{}` are three different submissions.
       def raw_hash(raw)
-        hash = raw.respond_to?(:to_unsafe_h) ? raw.to_unsafe_h : raw
-        hash.is_a?(Hash) ? hash.deep_stringify_keys : {}
+        value = raw.respond_to?(:to_unsafe_h) ? raw.to_unsafe_h : raw
+        value.is_a?(Hash) ? value.deep_stringify_keys : value
       end
 
       def fingerprint_for(step, **operation)

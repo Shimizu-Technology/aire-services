@@ -10,6 +10,10 @@ module Payroll
     READ_TIMEOUT = 10
     WRITE_TIMEOUT = 10
     CLAIM_TIMEOUT = 1.minute
+    # Worst-case HTTP time (connect, write, read). A send may only begin while it can still
+    # finish inside CLAIM_TIMEOUT, which fence activation relies on to treat older claims as resolved.
+    SEND_BUDGET = (OPEN_TIMEOUT + WRITE_TIMEOUT + READ_TIMEOUT).seconds
+    MAX_CLAIM_AGE_BEFORE_SEND = CLAIM_TIMEOUT - SEND_BUDGET
     ENQUEUE_RESERVATION_TIMEOUT = 5.minutes
     DELIVERY_BATCH_SIZE = 100
 
@@ -80,6 +84,7 @@ module Payroll
       return { event_id: event_id, status: "quarantined" } if StagingQuarantine.suppressed?("payroll_outbox_events", event_id)
       event = claim_event!
       return event if event.is_a?(Hash)
+      return claim_expired_result(event) if monotonic_now - @claimed_at_monotonic > MAX_CLAIM_AGE_BEFORE_SEND
 
       response = client.call(endpoint_uri, event.payload, request_headers(event))
       status = Integer(response.code)
@@ -111,8 +116,21 @@ module Payroll
           delivery_enqueued_until: nil
         )
         @attempt_claimed = true
+        @claimed_at_monotonic = monotonic_now
         event
       end
+    end
+
+    # The worker stalled between claiming and sending. The claim stays recorded (the retry
+    # backoff is the claim timeout), but nothing is sent: fence activation has already stopped
+    # counting a claim this old as possibly outstanding.
+    def claim_expired_result(event)
+      @attempt_claimed = false
+      { event_id: event.event_id, status: "claim_expired" }
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     def record_delivery!(status)

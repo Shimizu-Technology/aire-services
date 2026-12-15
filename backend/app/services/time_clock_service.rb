@@ -993,6 +993,11 @@ class TimeClockService
     def can_clock_in_info(user, schedule, existing_entry: nil)
       active = existing_entry.nil? ? active_entry_for(user) : existing_entry
       return { allowed: false, reason: "already_clocked_in" } if active
+      # Read-only (no lock): the authoritative check is in clock_in's transaction. This only
+      # keeps the phone and kiosk from offering a clock-in that native timekeeping owns.
+      if Payroll::PeriodOwnershipFence.work_date_fenced?(work_date: Time.current.in_time_zone(business_timezone).to_date, lock: nil)
+        return { allowed: false, reason: Payroll::PeriodOwnershipFence::NATIVE_OWNED_CODE }
+      end
       return { allowed: false, reason: "inactive_employee" } unless user.is_active?
       return { allowed: false, reason: "time_tracking_disabled" } unless user.time_tracking_enabled?
       return { allowed: false, reason: "categories_missing" } if user.assigned_time_categories.active.none?

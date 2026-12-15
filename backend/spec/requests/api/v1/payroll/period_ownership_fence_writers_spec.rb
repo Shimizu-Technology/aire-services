@@ -269,6 +269,167 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
     end
   end
 
+  describe "automatic settlement routing at legacy closeout" do
+    def publish_periods!
+      [ calendar_payload(external_id: "dec-a-2026", start_date: "2026-12-01", end_date: "2026-12-15", pay_date: "2026-12-31",
+                         prev_pay: "2026-12-15", cutoff_at: "2026-12-22T17:00:00+10:00"),
+        calendar_payload(external_id: "dec-b-2026", start_date: "2026-12-16", end_date: "2026-12-31", pay_date: "2027-01-15",
+                         prev_pay: "2026-12-31", cutoff_at: "2027-01-07T17:00:00+10:00") ].each do |payload|
+        Payroll::CalendarPeriodPublisher.new(payload, now: guam.local(2026, 12, 5, 12, 0)).call
+      end
+    end
+
+    def close_legacy_period_with_held_shift!
+      create(:time_entry, user: employee, time_category: category, work_date: Date.new(2026, 12, 10),
+             start_time: guam.local(2026, 12, 10, 8), end_time: guam.local(2026, 12, 10, 16),
+             hours: 8, status: "completed", entry_method: "manual", approval_status: "pending")
+      legacy = PayrollCalendarPeriod.find_by!(external_pay_period_id: "dec-a-2026")
+      travel_to(guam.local(2026, 12, 22, 18, 0)) do
+        expect(Payroll::ScheduledCutoffFinalizer.new(period_id: legacy.id, now: Time.current).call[:status]).to eq("finalized")
+      end
+      PayrollSettlementCase.find_by!(origin_payroll_batch: legacy.reload.payroll_batch)
+    end
+
+    it "leaves a case open and unassigned when the next regular period is native-owned" do
+      publish_periods!
+      activate_fence!(at: guam.local(2026, 12, 10, 9, 0))
+
+      held = close_legacy_period_with_held_shift!
+
+      expect(held).to have_attributes(status: "open", destination_kind: "unassigned", target_payroll_calendar_period_id: nil,
+                                      target_external_pay_period_id: nil)
+      expect(held.payroll_settlement_case_events.pluck(:event_type)).to eq([ "opened" ])
+    end
+
+    it "still routes the case to a legacy-owned next period (control)" do
+      publish_periods!
+
+      held = close_legacy_period_with_held_shift!
+
+      expect(held).to have_attributes(status: "scheduled", destination_kind: "regular", target_external_pay_period_id: "dec-b-2026")
+    end
+  end
+
+  describe "clock-in availability shown to phones and kiosks" do
+    it "stops offering clock-in on native dates and keeps it available on legacy dates" do
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: connection_uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("fence"),
+        in_flight_accounting: {}, updated_by_user: admin
+      )
+
+      travel_to(guam.local(2026, 12, 15, 9)) do
+        get "/api/v1/time_entries/current_status", headers: auth_headers(employee)
+        expect(json).to include("can_clock_in" => true, "clock_in_blocked_reason" => nil)
+      end
+      travel_to(guam.local(2026, 12, 16, 9)) do
+        get "/api/v1/time_entries/current_status", headers: auth_headers(employee)
+        expect(json).to include("can_clock_in" => false, "clock_in_blocked_reason" => "period_owned_by_native_timekeeping")
+      end
+    end
+  end
+
+  describe "employee change rejection and review corrections on native dates" do
+    def seed_fence!
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: connection_uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("fence"),
+        in_flight_accounting: {}, updated_by_user: admin
+      )
+    end
+
+    def changed_shift(date)
+      shift = create(:time_entry, user: employee, time_category: category, work_date: date, entry_method: "clock", status: "completed",
+                     approval_status: "pending", clock_in_at: guam.local(date.year, date.month, date.day, 7),
+                     clock_out_at: guam.local(date.year, date.month, date.day, 15),
+                     start_time: guam.local(date.year, date.month, date.day, 7), end_time: guam.local(date.year, date.month, date.day, 15), hours: 8)
+      shift.update!(end_time: shift.end_time + 40.minutes, clock_out_at: shift.clock_out_at + 40.minutes,
+                    original_employee_change: EmployeeTimeChange.capture(shift))
+      shift
+    end
+
+    def reject_change(entry)
+      post "/api/v1/time_entries/#{entry.id}/reject_change", params: { expected_version: entry.reload.lock_version, note: "Original is right" },
+        headers: auth_headers(admin)
+    end
+
+    it "refuses to reject an employee change on a native date and still rejects one on a legacy date" do
+      native = changed_shift(Date.new(2026, 12, 16))
+      legacy = changed_shift(Date.new(2026, 12, 14))
+      seed_fence!
+      before = native.reload.attributes
+
+      reject_change(native)
+      expect(response).to have_http_status(:conflict)
+      expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+      expect(native.reload.attributes).to eq(before)
+      expect(AuditLog.where(action: "time_entry.change_rejected")).not_to exist
+
+      reject_change(legacy)
+      expect(response).to have_http_status(:ok)
+      expect(legacy.reload.original_employee_change).to be_nil
+    end
+
+    it "refuses end_clock and resubmit_denied on native dates, changing nothing, while a legacy denied shift resubmits" do
+      open_native = create(:time_entry, user: employee, time_category: category, work_date: Date.new(2026, 12, 16), entry_method: "clock",
+                           status: "clocked_in", clock_in_at: guam.local(2026, 12, 16, 8), start_time: guam.local(2026, 12, 16, 8),
+                           end_time: nil, hours: 0)
+      denied = lambda do |date|
+        create(:time_entry, user: employee, time_category: category, work_date: date, entry_method: "manual", status: "completed",
+               approval_status: "denied", approved_by: admin, approval_note: "No",
+               start_time: guam.local(date.year, date.month, date.day, 8), end_time: guam.local(date.year, date.month, date.day, 16), hours: 8)
+      end
+      denied_native = denied.call(Date.new(2026, 12, 16))
+      denied_legacy = denied.call(Date.new(2026, 12, 14))
+      seed_fence!
+
+      correct = lambda do |entry, review_action, **extra|
+        patch "/api/v1/time_entries/#{entry.id}", headers: auth_headers(admin), as: :json, params: {
+          correction_reason: "Fixing it", time_entry: { review_action: review_action, expected_version: entry.reload.lock_version }.merge(extra)
+        }
+      end
+
+      [ [ open_native, "end_clock", { stop_date: "2026-12-16", end_time: "10:00", time_category_id: category.id } ],
+        [ denied_native, "resubmit_denied", {} ] ].each do |entry, action, extra|
+        before = entry.reload.attributes
+        correct.call(entry, action, **extra)
+        expect(response).to have_http_status(:conflict), action
+        expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+        expect(entry.reload.attributes).to eq(before)
+      end
+      expect(AuditLog.where(action: %w[time_entry.clock_ended time_entry.denied_resubmitted])).not_to exist
+
+      correct.call(denied_legacy, "resubmit_denied")
+      expect(response).to have_http_status(:ok)
+      expect(denied_legacy.reload.approval_status).to eq("pending")
+    end
+  end
+
+  describe "republishing a calendar period" do
+    it "refuses a publication that gives an existing native period legacy dates, leaving it unchanged" do
+      native_period = Payroll::CalendarPeriodPublisher.new(
+        calendar_payload(external_id: "dec-b-2026", start_date: "2026-12-16", end_date: "2026-12-31", pay_date: "2027-01-15",
+                         prev_pay: "2026-12-31", cutoff_at: "2027-01-07T17:00:00+10:00"),
+        now: guam.local(2026, 12, 5, 12, 0)
+      ).call.period
+      activate_fence!(at: guam.local(2026, 12, 10, 9, 0))
+      before = native_period.reload.attributes
+
+      # Same period id, now claiming legacy dates: the stored period is native-owned, so it stays refused.
+      put "/api/v1/payroll/calendar_periods/dec-b-2026",
+          params: calendar_payload(external_id: "dec-b-2026", start_date: "2026-12-01", end_date: "2026-12-15", pay_date: "2026-12-31",
+                                   prev_pay: "2026-12-15", cutoff_at: "2026-12-22T17:00:00+10:00").merge(schedule_version: 2),
+          headers: secret_headers, as: :json
+
+      expect(response).to have_http_status(:conflict)
+      expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+      expect(native_period.reload.attributes).to eq(before)
+      expect(PayrollCalendarPeriodRevision.where(payroll_calendar_period: native_period).count).to eq(1)
+    end
+  end
+
   describe "payroll batch preview and CSV export" do
     def seed_fence!(effective_on: Date.new(2026, 12, 16))
       PayrollPeriodOwnershipFence.create!(
@@ -389,6 +550,10 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
              overtime_status: "none")
 
       activate_fence!(at: guam.local(2026, 12, 10, 9, 0))
+      cutoff_before = post_period.reload.cutoff_at
+      version_before = post_period.schedule_version
+      batches_before = PayrollBatch.count
+      exports_before = ReportExport.count
 
       # 1. Post-boundary calendar publication -> 409
       put "/api/v1/payroll/calendar_periods/jan-a-2027",
@@ -419,6 +584,7 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
       expect(response).to have_http_status(:conflict)
       expect(json["code"]).to eq("period_owned_by_native_timekeeping")
       expect(json["ownership"]).to eq("boundary_overlap")
+      expect(PayrollCalendarPeriod.where(external_pay_period_id: %w[jan-a-2027 overlap-2026])).not_to exist
 
       # 3. LockControl change_lock_time on post-boundary period -> 409
       post "/api/v1/payroll_cutoff/lock_time",
@@ -432,6 +598,8 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
            headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:conflict)
       expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+      expect(post_period.reload).to have_attributes(cutoff_at: cutoff_before, schedule_version: version_before)
+      expect(AuditLog.where(action: [ Payroll::LockControl::ATTEMPTED, Payroll::LockControl::REQUESTED ])).not_to exist
 
       # 4. Admin batch finalization for post-boundary AND boundary-overlap -> 409
       post "/api/v1/admin/payroll_batches",
@@ -447,6 +615,7 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
       expect(response).to have_http_status(:conflict)
       expect(json["code"]).to eq("period_owned_by_native_timekeeping")
       expect(json["ownership"]).to eq("boundary_overlap")
+      expect(PayrollBatch.count).to eq(batches_before)
 
       # 5. Time summary export for post-boundary -> 409
       get "/api/v1/payroll/time_summary",
@@ -454,6 +623,7 @@ RSpec.describe "Period ownership fence writer enforcement", type: :request do
           headers: secret_headers
       expect(response).to have_http_status(:conflict)
       expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+      expect(ReportExport.count).to eq(exports_before)
 
       # 6. Background ScheduledCutoffFinalizer returns status: "fenced" without creating a batch
       travel_to(guam.local(2027, 1, 7, 18, 0)) do

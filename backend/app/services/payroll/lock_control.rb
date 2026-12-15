@@ -11,6 +11,9 @@ module Payroll
     # effect can't change once it is this close, so delivery lands in time.
     MIN_LEAD = 15.minutes
     REQUESTED = "payroll_calendar_period.cutoff_change_requested"
+    # Written under the shared fence lock before the outbound call, so a request
+    # in flight is durable and visible to fence activation until REQUESTED records its outcome.
+    ATTEMPTED = "payroll_calendar_period.cutoff_change_attempted"
     PROCESSING = "A lock-time change may still be processing. Check this page in a minute before trying again."
     REJECTED = "payroll_calendar_period.publication_rejected"
 
@@ -104,6 +107,7 @@ module Payroll
           .where("occurred_at > ?", Time.current - 1.minute).order(occurred_at: :desc, id: :desc).first
         raise Error, PROCESSING if recent&.outcome == "deferred"
 
+        record_attempt!(user, action, target, reason)
         begin
           change = CutoffChangeClient.new.request_change(
             external_pay_period_id: period.external_pay_period_id,
@@ -261,6 +265,32 @@ module Payroll
       end
     end
 
+    # The authoritative fence check for this request. The shared fence lock is held only
+    # until this transaction commits, so the check and the durable ATTEMPTED record are one
+    # atomic step: activation either runs first (this refuses) or sees the record and
+    # accounts for an unresolved request, even though the HTTP call below holds no lock.
+    def record_attempt!(user, action, target, reason)
+      ActiveRecord::Base.transaction do
+        PeriodOwnershipFence.require_period_writable!(period: period)
+        AuditLog.record!(
+          action: ATTEMPTED,
+          actor: user,
+          source: "admin",
+          event_category: "payroll",
+          outcome: "succeeded",
+          auditable: period,
+          metadata: {
+            external_pay_period_id: period.external_pay_period_id,
+            requested_action: action.to_s,
+            requested_cutoff_at: target&.iso8601,
+            current_cutoff_at: period.cutoff_at.iso8601,
+            schedule_version: period.schedule_version,
+            reason: reason
+          }.compact
+        )
+      end
+    end
+
     def audit!(user, action, target, reason, outcome, change: nil, error: nil)
       AuditLog.record!(
         action: REQUESTED,
@@ -274,6 +304,7 @@ module Payroll
           requested_action: action.to_s,
           requested_cutoff_at: target&.iso8601,
           current_cutoff_at: period.cutoff_at.iso8601,
+          schedule_version: period.schedule_version,
           reason: reason,
           cornerstone_override_id: change&.fetch("override_id", nil),
           cornerstone_cutoff_at: change&.fetch("cutoff_at", nil),

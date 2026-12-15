@@ -101,6 +101,11 @@ module Payroll
       # the claim as resolved until the send finishes, so activation cannot tell a
       # claim that is about to send from one that already did. A delivery attempt
       # inside the claim window is therefore treated as possibly outstanding.
+      #
+      # Operational assumption: a claimed send starts and finishes inside
+      # OutboxDispatcher::CLAIM_TIMEOUT. The dispatcher enforces it by refusing to start
+      # the HTTP call once the claim is older than OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND,
+      # so even a worker that stalled after claiming cannot send after the window closes.
       def outbox_sends_possibly_outstanding_count(effective_on, now: Time.current)
         PayrollOutboxEvent
           .joins(:payroll_calendar_period)
@@ -110,8 +115,8 @@ module Payroll
           .count
       end
 
-      # Pending or deferred LockControl cutoff-change requests on post-boundary
-      # calendar periods that Cornerstone has not yet republished.
+      # Pending, deferred or still-unrecorded LockControl cutoff-change requests on
+      # post-boundary calendar periods that Cornerstone has not yet republished.
       def undelivered_calendar_publications_count(effective_on, now: Time.current)
         periods = PayrollCalendarPeriod
           .where("end_date >= ?", effective_on)
@@ -124,31 +129,40 @@ module Payroll
           pending = state[:pending_change]
           next true if pending && pending[:state] == "pending"
 
-          deferred_request_unresolved?(period, now: now)
+          unconfirmed_requests(period).any? { |request| unconfirmed_request_unresolved?(period, request, now: now) }
         end
       end
 
-      # A deferred request (AIRE could not confirm Cornerstone's answer) may still
-      # be published after the duplicate-request guard in LockControl#request! has
-      # lapsed, so it stays undelivered until a publication or rejection arrives or
-      # its requested time passes.
-      def deferred_request_unresolved?(period, now:)
-        request = AuditLog
-          .where(action: LockControl::REQUESTED, outcome: "deferred", auditable: period)
-          .order(occurred_at: :desc, id: :desc)
-          .first
-        return false unless request
+      # Requests whose outcome AIRE never confirmed: every deferred one (Cornerstone's answer
+      # was not seen), and every ATTEMPTED record with no outcome row after it (the request is
+      # in flight, or the process died before recording one). Each is judged on its own, so a
+      # newer request that has expired cannot hide an older one that is still live.
+      def unconfirmed_requests(period)
+        deferred = AuditLog.where(action: LockControl::REQUESTED, outcome: "deferred", auditable: period).to_a
+        outcomes = AuditLog.where(action: LockControl::REQUESTED, auditable: period).pluck(:occurred_at)
+        attempts = AuditLog.where(action: LockControl::ATTEMPTED, auditable: period).to_a
+          .reject { |attempt| outcomes.any? { |recorded| recorded >= attempt.occurred_at } }
+        deferred + attempts
+      end
+
+      # Stays undelivered until Cornerstone's publication or rejection of that request arrives, or its
+      # requested time passes. A publication or rejection resolves it only if it is newer than the
+      # schedule version the request was made against; rows written before that version was
+      # recorded fall back to "anything after the request".
+      def unconfirmed_request_unresolved?(period, request, now:)
         return false if deferred_request_expired?(period, request, now: now)
 
-        published = PayrollCalendarPeriodRevision
+        requested_against = request.metadata.is_a?(Hash) ? request.metadata["schedule_version"] : nil
+        revisions = PayrollCalendarPeriodRevision
           .where(payroll_calendar_period_id: period.id)
           .where("created_at > ?", request.occurred_at)
-          .exists?
-        rejected = AuditLog
+        revisions = revisions.where("schedule_version > ?", requested_against.to_i) if requested_against
+        rejections = AuditLog
           .where(action: LockControl::REJECTED, auditable: period)
           .where("occurred_at > ?", request.occurred_at)
-          .exists?
-        !(published || rejected)
+        rejections = rejections.where("(metadata->>'schedule_version')::integer > ?", requested_against.to_i) if requested_against
+
+        !(revisions.exists? || rejections.exists?)
       end
 
       def deferred_request_expired?(period, request, now:)

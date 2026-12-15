@@ -876,6 +876,56 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     end
   end
 
+  describe "strict request typing" do
+    it "accepts only a JSON boolean (or omission) for account_for_in_flight" do
+      [ "disabled", "false", "true", 1, 0, [], {} ].each do |bad|
+        expect do
+          transitions.activate(request_id: SecureRandom.uuid, reason: "Typed", external_fence_request: fence_request, account_for_in_flight: bad)
+        end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("invalid_fence_request") }, bad.inspect
+      end
+      expect(PayrollPeriodOwnershipFenceEvent.count).to eq(0)
+
+      expect(transitions.activate(request_id: SecureRandom.uuid, reason: "Omitted", external_fence_request: fence_request,
+                                  account_for_in_flight: nil).fence.state).to eq("fenced")
+    end
+
+    it "keeps the submitted JSON type in the replay fingerprint, so false, nil and {} are different requests" do
+      request_id = SecureRandom.uuid
+      expect do
+        transitions.activate(request_id: request_id, reason: "First", external_fence_request: {})
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("invalid_fence_request") }
+
+      [ false, nil, [], "x" ].each do |different|
+        expect do
+          transitions.activate(request_id: request_id, reason: "Retry", external_fence_request: different)
+        end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("request_reused") }, different.inspect
+      end
+      expect do
+        transitions.activate(request_id: request_id, reason: "Identical", external_fence_request: {})
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect(error.code).to eq("invalid_fence_request")
+        expect(error.details[:replayed_refusal]).to be(true)
+      end
+    end
+  end
+
+  describe "late replay of an older request" do
+    it "returns the original event beside the current fence, with no proof once that generation is released" do
+      request_id = SecureRandom.uuid
+      request = fence_request
+      applied = transitions.activate(request_id: request_id, reason: "Activate", external_fence_request: request)
+      transitions(at: now + 2.hours).release(request_id: SecureRandom.uuid, reason: "Release", external_release: signed_release)
+
+      replay = transitions(at: now + 3.hours).activate(request_id: request_id, reason: "Delayed retry", external_fence_request: request)
+
+      expect(replay.replayed).to be(true)
+      expect(replay.event.id).to eq(applied.event.id)
+      expect(replay.event).to have_attributes(event_type: "activation_applied", to_state: "fenced", activation_generation: 1)
+      expect(replay.fence).to have_attributes(state: "legacy_open", activation_generation: 2)
+      expect(replay.verification).to be_nil
+    end
+  end
+
   describe "generation baseline ordering" do
     it "does not count a request refused for an invalid date, even when the shared secret is also missing" do
       expect do
@@ -965,6 +1015,101 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
     end
 
+    describe "cutoff-change attempts with no recorded outcome" do
+      def attempt(period, occurred_at:, **metadata)
+        AuditLog.record!(action: Payroll::LockControl::ATTEMPTED, actor: admin, auditable: period, event_category: "payroll",
+          occurred_at: occurred_at, metadata: { requested_action: "change" }.merge(metadata))
+      end
+
+      def outcome(period, outcome:, occurred_at:)
+        AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
+          outcome: outcome, occurred_at: occurred_at, metadata: { requested_action: "change" })
+      end
+
+      it "counts an attempt until an outcome row is recorded after it, and no older outcome clears it" do
+        period = period_after_boundary
+        outcome(period, outcome: "failed", occurred_at: now - 30.minutes)
+        attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: (now + 3.days).iso8601)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+        outcome(period, outcome: "failed", occurred_at: now - 9.minutes)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "keeps an attempt whose process died counted past the claim windows until publication, rejection or expiry" do
+        period = period_after_boundary
+        attempt(period, occurred_at: now - 3.hours, requested_cutoff_at: (now + 3.days).iso8601)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+        PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 2, publication_id: SecureRandom.uuid,
+          request_checksum: Digest::SHA256.hexdigest("v2"), payload: {}, published_at: now)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "judges every deferred request on its own: a newer expired lock_now cannot hide an older live change" do
+        period = period_after_boundary
+        deferred_request(period, occurred_at: now - 3.hours, requested_cutoff_at: (now + 3.days).iso8601)
+        deferred_request(period, occurred_at: now - 2.hours, requested_action: "lock_now")
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+      end
+
+      it "is cleared only by a publication or rejection newer than the version the request was made against" do
+        period = period_after_boundary
+        attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: (now + 3.days).iso8601, schedule_version: 3)
+
+        PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 3, publication_id: SecureRandom.uuid,
+          request_checksum: Digest::SHA256.hexdigest("v3"), payload: {}, published_at: now)
+        AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: period,
+          event_category: "payroll", outcome: "failed", occurred_at: now - 5.minutes, metadata: { schedule_version: 3, error: "older" })
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+        PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 4, publication_id: SecureRandom.uuid,
+          request_checksum: Digest::SHA256.hexdigest("v4"), payload: {}, published_at: now)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "stops counting an attempt whose requested time has passed" do
+        period = period_after_boundary
+        attempt(period, occurred_at: now - 3.hours, requested_cutoff_at: (now - 1.hour).iso8601)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+    end
+
+    describe "a delayed outbox worker" do
+      let(:env) { { "CORNERSTONE_PAYROLL_EVENTS_URL" => "https://payroll.example.test/events", "PAYROLL_SHARED_SECRET" => shared_secret } }
+      let(:sent) { [] }
+      let(:client) { ->(*args) { sent << args; Struct.new(:code).new("200") } }
+      let(:event) do
+        PayrollOutboxEvent.create!(payroll_calendar_period: period_after_boundary, event_type: "payroll_batch.finalized",
+          occurred_at: now, payload: { event_type: "payroll_batch.finalized" })
+      end
+
+      def dispatch(elapsed_between_claim_and_send)
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, env: env, client: client)
+        allow(dispatcher).to receive(:monotonic_now).and_return(1000.0, 1000.0 + elapsed_between_claim_and_send)
+        dispatcher.call
+      end
+
+      it "does not start the HTTP call once its claim is too old to finish inside the claim window" do
+        stalled = Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND.to_f + 1
+
+        expect(dispatch(stalled)).to include(status: "claim_expired")
+        expect(sent).to be_empty
+        expect(event.reload).to have_attributes(delivery_status: "pending", delivery_attempts: 1)
+        expect(event.next_delivery_attempt_at).to be > Time.current
+      end
+
+      it "sends when the claim is still young enough (control)" do
+        expect(dispatch(Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND.to_f - 1)).to include(status: "delivered")
+        expect(sent.size).to eq(1)
+      end
+
+      it "leaves the send budget inside the claim window the inventory relies on" do
+        expect(Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND + Payroll::OutboxDispatcher::SEND_BUDGET)
+          .to eq(Payroll::OutboxDispatcher::CLAIM_TIMEOUT)
+      end
+    end
+
     describe "outbox sends that may still be in flight" do
       def outbox_event(period, last_attempt_at:)
         PayrollOutboxEvent.create!(payroll_calendar_period: period, event_type: "payroll_batch.finalized", occurred_at: now,
@@ -1023,6 +1168,106 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     end
   end
 
+  describe "cutoff-change request lifecycle versus activation" do
+    # Class-level so each thread gets its own connection; data is committed and cleaned up below.
+    self.use_transactional_tests = false
+
+    let(:jan_effective_on) { Date.new(2027, 1, 1) }
+    let(:requested_cutoff) { guam.local(2027, 1, 20, 17) }
+    let!(:period) do
+      create(:payroll_calendar_period, external_pay_period_id: "cutoff-lifecycle-jan", start_date: "2027-01-01", end_date: "2027-01-15",
+        pay_date: "2027-01-29", cutoff_at: guam.local(2027, 1, 22, 17), lock_mode: "scheduled", cutoff_enforcement_starts_on: "2026-10-16")
+    end
+
+    around do |example|
+      example.run
+    ensure
+      ActiveRecord::Base.transaction do
+        conn = ActiveRecord::Base.connection
+        conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fence_events_append_only ON payroll_period_ownership_fence_events")
+        conn.execute("DROP TRIGGER IF EXISTS payroll_period_ownership_fences_lifecycle ON payroll_period_ownership_fences")
+        conn.execute("DELETE FROM payroll_period_ownership_fence_events")
+        conn.execute("DELETE FROM payroll_period_ownership_fences")
+        conn.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
+        conn.execute("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_append_only")
+        AuditLog.where(auditable_type: [ "PayrollPeriodOwnershipFenceEvent", "PayrollCalendarPeriod" ]).delete_all
+        conn.execute("ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_append_only")
+        conn.execute("ALTER TABLE payroll_calendar_periods DISABLE TRIGGER payroll_calendar_periods_cutoff_guard")
+        PayrollCalendarPeriod.where(id: period.id).delete_all
+        conn.execute("ALTER TABLE payroll_calendar_periods ENABLE TRIGGER payroll_calendar_periods_cutoff_guard")
+        User.where(id: admin.id).delete_all
+      end
+    end
+
+    def request_change!
+      Payroll::LockControl.new(period: PayrollCalendarPeriod.find(period.id), now: now).request!(
+        user: admin, action: "change", reason: "Move the lock", publication_id: period.publication_id,
+        request_id: SecureRandom.uuid, cutoff_at: requested_cutoff.iso8601
+      )
+    end
+
+    def activate_jan!(account: false)
+      transitions.activate(request_id: SecureRandom.uuid, reason: "Activate from Jan 1", account_for_in_flight: account,
+        external_fence_request: fence_request("native_effective_on" => jan_effective_on.iso8601))
+    end
+
+    it "refuses activation while a request is in flight, then proceeds once its outcome is recorded" do
+      entered = Queue.new
+      release = Queue.new
+      client = Object.new
+      client.define_singleton_method(:request_change) do |**|
+        entered << :in_flight
+        release.pop(timeout: 10)
+        raise Payroll::CutoffChangeClient::Rejected.new("Cornerstone refused", status: 422)
+      end
+      allow(Payroll::CutoffChangeClient).to receive(:new).and_return(client)
+      requester = nil
+
+      begin
+        requester = Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection { request_change! }
+        rescue StandardError => e
+          e
+        end
+        expect(entered.pop(timeout: 10)).to eq(:in_flight)
+
+        expect(Payroll::PeriodOwnershipFence::Inventory.undelivered_calendar_publications_count(jan_effective_on, now: now)).to eq(1)
+        expect { activate_jan! }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+          expect(error.code).to eq("external_in_flight_unaccounted")
+          expect(error.details[:unaccounted_categories]).to include("undelivered_calendar_publications")
+          expect(error.details.dig(:in_flight, "undelivered_calendar_publications")).to eq("observed" => 1, "accounted" => 0)
+        end
+        expect(PayrollPeriodOwnershipFence.count).to eq(0)
+
+        release << :answer
+        expect(requester.value).to be_a(Payroll::CutoffChangeClient::Rejected)
+      ensure
+        release << :answer
+        requester&.join(10) || requester&.kill
+        requester&.join(2)
+      end
+
+      result = activate_jan!(account: true)
+      expect(result.verification["in_flight"]["undelivered_calendar_publications"]).to eq("observed" => 0, "accounted" => 0)
+      expect(result.fence.state).to eq("fenced")
+    end
+
+    it "refuses a request that passes its first fence check and loses the race to activation" do
+      client = instance_double(Payroll::CutoffChangeClient)
+      allow(Payroll::CutoffChangeClient).to receive(:new).and_return(client)
+      allow(client).to receive(:request_change)
+      allow_any_instance_of(Payroll::LockControl).to receive(:validate_action!).and_wrap_original do |original, *args|
+        original.call(*args).tap { activate_jan!(account: true) } # activation commits after the early check
+      end
+
+      expect { request_change! }.to raise_error(Payroll::PeriodOwnershipFence::PeriodOwnedByNative)
+
+      expect(client).not_to have_received(:request_change)
+      expect(AuditLog.where(action: Payroll::LockControl::ATTEMPTED, auditable: period)).not_to exist
+      expect(PayrollPeriodOwnershipFence.sole.state).to eq("fenced")
+    end
+  end
+
   describe "FOR SHARE / FOR UPDATE concurrency serialization" do
     # Class-level so no fixture transaction pins every thread to one shared connection.
     self.use_transactional_tests = false
@@ -1039,7 +1284,9 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         conn.execute("DELETE FROM payroll_period_ownership_fence_events")
         conn.execute("DELETE FROM payroll_period_ownership_fences")
         conn.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
+        conn.execute("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_append_only")
         AuditLog.where(auditable_type: "PayrollPeriodOwnershipFenceEvent").delete_all
+        conn.execute("ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_append_only")
         User.where(id: admin.id).delete_all
       end
     end
@@ -1124,9 +1371,23 @@ RSpec.describe Payroll::PeriodOwnershipFence do
 
         expect(writer_result).to eq("period_owned_by_native_timekeeping")
       ensure
-        # Release and join both workers before the database cleanup runs.
+        # Release both workers, then stop each one independently so one worker's error
+        # can neither hide the other's nor leave a thread alive during database teardown.
         proceed << :commit
-        [ activator, writer ].compact.each { |thread| thread.join(10) || thread.kill }
+        worker_errors = stop_workers(activator, writer)
+        raise worker_errors.first if worker_errors.any? && $!.nil?
+      end
+    end
+
+    def stop_workers(*threads)
+      threads.compact.filter_map do |thread|
+        thread.join(10) || thread.kill
+        thread.join(2)
+        nil
+      rescue StandardError => e
+        thread.kill
+        thread.join(2)
+        e
       end
     end
   end
