@@ -293,16 +293,18 @@ module Payroll
           )
         end
 
-        # Local guard: a delivery worker may have claimed a post-boundary finalized-batch
-        # event before the fence and still be sending it. Accounting for the pending
-        # event would not stop that send, so wait until the attempt resolves.
-        outstanding_sends = Inventory.outbox_sends_possibly_outstanding_count(parsed[:native_effective_on], now: now)
-        if outstanding_sends.positive?
+        # Completion guard: a worker that passed its final check holds the send lock until its HTTP call
+        # ends, however long that takes. Holding it here also stops a new send from starting before this
+        # transaction commits; that worker then re-reads the fence and refuses. Taken BEFORE the ledger
+        # read below: a worker that records SEND_STARTED under the shared lock and then loses its session
+        # releases the lock only after its row is committed, so once this lock is ours every such row is
+        # visible to the read that follows. Reading the ledger first could miss one written in between.
+        unless PeriodOwnershipFence.try_exclusive_send_lock!
           error = Error.new(
             "post_boundary_delivery_in_flight",
-            "AIRE may still be sending #{outstanding_sends} finalized-batch #{outstanding_sends == 1 ? 'event' : 'events'} for pay periods on or after #{parsed[:native_effective_on].iso8601}. Retry once the delivery attempt finishes.",
+            "AIRE is sending a finalized-batch event to Cornerstone Payroll right now. Retry once the delivery finishes.",
             status: :conflict,
-            details: { outstanding_sends: outstanding_sends }
+            details: { reason: "send_in_progress" }
           )
           return record_refusal(
             fence: fence, step: "activate", event_type: "activation_refused", error: error,
@@ -315,15 +317,16 @@ module Payroll
           )
         end
 
-        # Completion guard: a worker that passed its final check holds the send lock until its HTTP call
-        # ends, however long that takes. Holding it here also stops a new send from starting before this
-        # transaction commits; that worker then re-reads the fence and refuses.
-        unless PeriodOwnershipFence.try_exclusive_send_lock!
+        # Local guard (read with the send lock already held): a delivery worker may have claimed a post-boundary finalized-batch
+        # event before the fence and still be sending it. Accounting for the pending
+        # event would not stop that send, so wait until the attempt resolves.
+        outstanding_sends = Inventory.outbox_sends_possibly_outstanding_count(parsed[:native_effective_on], now: now)
+        if outstanding_sends.positive?
           error = Error.new(
             "post_boundary_delivery_in_flight",
-            "AIRE is sending a finalized-batch event to Cornerstone Payroll right now. Retry once the delivery finishes.",
+            "AIRE may still be sending #{outstanding_sends} finalized-batch #{outstanding_sends == 1 ? 'event' : 'events'} for pay periods on or after #{parsed[:native_effective_on].iso8601}. Retry once the delivery attempt finishes.",
             status: :conflict,
-            details: { reason: "send_in_progress" }
+            details: { outstanding_sends: outstanding_sends }
           )
           return record_refusal(
             fence: fence, step: "activate", event_type: "activation_refused", error: error,

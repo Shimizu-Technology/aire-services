@@ -1734,6 +1734,56 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         SQL
       end
 
+      it "sees a send recorded just before activation takes the send lock, even when that worker's session is lost" do
+        claimed = Queue.new
+        resume = Queue.new
+        in_call = Queue.new
+        finish = Queue.new
+        results = Queue.new
+        worker_pid = nil
+        client = lambda do |*_args|
+          worker_pid = ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+          in_call << :sending
+          finish.pop(timeout: 10)
+          Struct.new(:code).new("200")
+        end
+        # Claimed ten minutes ago (outside the claim window), then paused: it holds neither lock yet, so
+        # nothing but its own progress can show activation that a send is coming. (A worker that has not
+        # claimed yet cannot get past the fence lock activation holds, so it is the paused one that matters.)
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:claim_event!).and_wrap_original do |claim|
+          claim.call.tap do
+            claimed << :claimed
+            resume.pop(timeout: 10)
+          end
+        end
+        worker = run_worker(dispatcher, results)
+        expect(claimed.pop(timeout: 10)).to eq(:claimed)
+
+        # Activation is under way and has not yet taken the send lock. The worker now takes the shared lock,
+        # sees no fence, commits SEND_STARTED, and loses its session as activation reaches the lock. The lock is
+        # then free, so only a ledger read made AFTER taking it can still see the send.
+        allow(Payroll::PeriodOwnershipFence).to receive(:try_exclusive_send_lock!).and_wrap_original do |original|
+          resume << :go
+          expect(in_call.pop(timeout: 10)).to eq(:sending)
+          ActiveRecord::Base.connection.select_value("SELECT pg_terminate_backend(#{worker_pid})")
+          expect(wait_until { send_lock_holders.zero? }).to be(true)
+          original.call
+        end
+
+        begin
+          expect { activate_jan!(account: true) }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+            expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
+            expect(error.details[:outstanding_sends]).to eq(1)
+          end
+          expect(PayrollPeriodOwnershipFence.count).to eq(0)
+        ensure
+          resume << :go
+          finish << :done
+          stop(worker)
+        end
+      end
+
       it "stops a worker that was paused after its claim from sending once activation has committed" do
         claimed = Queue.new
         resume = Queue.new
