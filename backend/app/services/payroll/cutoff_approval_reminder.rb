@@ -30,6 +30,7 @@ module Payroll
       return result("not_due") unless due?
 
       period.with_lock do
+        next result("fenced") if PeriodOwnershipFence.period_fenced?(period: period, lock: "FOR SHARE")
         next result("already_sent") if already_sent?
 
         rows = pending_rows

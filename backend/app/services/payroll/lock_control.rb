@@ -11,10 +11,21 @@ module Payroll
     # effect can't change once it is this close, so delivery lands in time.
     MIN_LEAD = 15.minutes
     REQUESTED = "payroll_calendar_period.cutoff_change_requested"
+    # Written under the shared fence lock before the outbound call, so a request
+    # in flight is durable and visible to fence activation until REQUESTED records its outcome.
+    ATTEMPTED = "payroll_calendar_period.cutoff_change_attempted"
     PROCESSING = "A lock-time change may still be processing. Check this page in a minute before trying again."
     REJECTED = "payroll_calendar_period.publication_rejected"
 
     class Error < StandardError; end
+
+    # A schedule version read from audit metadata, parsed in Ruby so an out-of-range or malformed
+    # value can never reach a SQL integer cast. nil when it is not a plain integer.
+    def self.safe_version(value)
+      Integer(value.to_s, 10)
+    rescue ArgumentError, TypeError
+      nil
+    end
 
     def self.period
       PayrollCalendarPeriod.scheduled_locks.where(status: %w[scheduled failed]).order(:cutoff_at, :id).first
@@ -70,7 +81,7 @@ module Payroll
 
     # Cornerstone refused or AIRE could not apply this publication. Kept so
     # the lock card can explain why an accepted change never arrived.
-    def self.record_rejection!(external_pay_period_id:, schedule_version:, publication_id:, error:)
+    def self.record_rejection!(external_pay_period_id:, schedule_version:, publication_id:, error:, cutoff_at: nil, cutoff_source: nil)
       period = PayrollCalendarPeriod.find_by(external_pay_period_id: external_pay_period_id.to_s)
       version = Integer(schedule_version.to_s, 10, exception: false)
       return unless period && version && version > period.schedule_version
@@ -79,7 +90,9 @@ module Payroll
         action: REJECTED, actor: nil, actor_kind: "integration", source: "integration", event_category: "payroll",
         outcome: "failed", auditable: period,
         metadata: { external_pay_period_id: period.external_pay_period_id, schedule_version: version,
-                    publication_id: publication_id.to_s.presence, error: error.to_s.truncate(500) }.compact
+                    publication_id: publication_id.to_s.presence, error: error.to_s.truncate(500),
+                    # What the refused publication asked for, so fence activation can tell whether it answers a given request.
+                    cutoff_at: cutoff_at.to_s.presence, cutoff_source: cutoff_source.to_s.presence }.compact
       )
     rescue StandardError => e
       Rails.logger.error("Payroll calendar rejection could not be recorded: #{e.class}: #{e.message}")
@@ -89,6 +102,7 @@ module Payroll
     # updated later by Cornerstone's publication, never by this call.
     def request!(user:, action:, reason:, publication_id:, request_id:, cutoff_at: nil)
       raise Error, "Owner or admin access required" unless user&.can_manage_payroll?
+      ActiveRecord::Base.transaction { PeriodOwnershipFence.require_period_writable!(period: period) }
       raise Error, "Choose lock now, change, or reset" unless ACTIONS.include?(action.to_s)
       raise Error, "This pay period changed. Refresh and try again." unless publication_id.to_s == period.publication_id
 
@@ -97,12 +111,14 @@ module Payroll
       raise Error, "Keep the reason under #{REASON_MAX} characters" if reason.length > REASON_MAX
 
       target = validate_action!(action.to_s, cutoff_at)
+      attempt_id = nil
       with_change_lock do
         # A timed-out request may still have gone through; give Cornerstone a minute to publish it.
         recent = AuditLog.where(action: REQUESTED, auditable: period)
           .where("occurred_at > ?", Time.current - 1.minute).order(occurred_at: :desc, id: :desc).first
         raise Error, PROCESSING if recent&.outcome == "deferred"
 
+        attempt_id = record_attempt!(user, action, target, reason)
         begin
           change = CutoffChangeClient.new.request_change(
             external_pay_period_id: period.external_pay_period_id,
@@ -114,16 +130,20 @@ module Payroll
           )
         rescue CutoffChangeClient::Unconfirmed => e
           # Recorded before the lock is released, so the next request sees it.
-          audit!(user, action, target, reason, "deferred", error: e.message)
+          audit!(user, action, target, reason, "deferred", attempt_id: attempt_id, error: e.message)
           raise
         end
-        audit!(user, action, target, reason, "succeeded", change: change)
+        audit!(user, action, target, reason, "succeeded", attempt_id: attempt_id, change: change)
         change
       end
     rescue CutoffChangeClient::Unconfirmed
       raise
     rescue CutoffChangeClient::Error => e
-      audit!(user, action, target, reason, "failed", error: e.message)
+      # Cornerstone's own refusal, or a failure before anything was sent, proves nothing was applied.
+      # Any other failure (a dropped connection, a 5xx, an unexpected response) may have happened
+      # after Cornerstone committed.
+      audit!(user, action, target, reason, "failed", attempt_id: attempt_id, error: e.message,
+             uncertain: !(e.is_a?(CutoffChangeClient::Rejected) || e.is_a?(CutoffChangeClient::NotSent)))
       raise
     end
 
@@ -137,6 +157,7 @@ module Payroll
 
     def unavailable_reason
       return "Connected payroll is paused" unless ConnectedPayrollMode.enabled?
+      return "Native Cornerstone Payroll timekeeping owns this pay period" if PeriodOwnershipFence.period_fenced?(period: period, lock: nil)
       return "This period locks manually from Cornerstone Payroll" unless period.scheduled_lock_enforced?
       return "This period needs attention before its lock time can change" unless period.status == "scheduled"
       return "This period is already locking" if period.cutoff_at <= now
@@ -207,9 +228,10 @@ module Payroll
       version = request&.metadata&.fetch("cornerstone_schedule_version", nil).to_i
       return unless version > period.schedule_version
 
-      rejection = AuditLog.where(action: REJECTED, auditable: period)
-        .where("(metadata->>'schedule_version')::integer >= ?", version)
-        .order(occurred_at: :desc, id: :desc).first
+      rejection = AuditLog.where(action: REJECTED, auditable: period).order(occurred_at: :desc, id: :desc).detect do |row|
+        rejected = self.class.safe_version(row.metadata.is_a?(Hash) ? row.metadata["schedule_version"] : nil)
+        rejected && rejected >= version
+      end
       {
         state: rejection ? "rejected" : (expired?(request.metadata) ? "expired" : "pending"),
         action: request.metadata["requested_action"],
@@ -259,26 +281,65 @@ module Payroll
       end
     end
 
-    def audit!(user, action, target, reason, outcome, change: nil, error: nil)
-      AuditLog.record!(
-        action: REQUESTED,
-        actor: user,
-        source: "admin",
-        event_category: "payroll",
-        outcome: outcome,
-        auditable: period,
-        metadata: {
-          external_pay_period_id: period.external_pay_period_id,
-          requested_action: action.to_s,
-          requested_cutoff_at: target&.iso8601,
-          current_cutoff_at: period.cutoff_at.iso8601,
-          reason: reason,
-          cornerstone_override_id: change&.fetch("override_id", nil),
-          cornerstone_cutoff_at: change&.fetch("cutoff_at", nil),
-          cornerstone_schedule_version: change&.dig("publication", "schedule_version"),
-          error: error
-        }.compact
-      )
+    # The authoritative fence check for this request. The shared fence lock is held only
+    # until this transaction commits, so the check and the durable ATTEMPTED record are one
+    # atomic step: activation either runs first (this refuses) or sees the record and
+    # accounts for an unresolved request, even though the HTTP call below holds no lock.
+    def record_attempt!(user, action, target, reason)
+      attempt_id = SecureRandom.uuid
+      ActiveRecord::Base.transaction do
+        PeriodOwnershipFence.require_period_writable!(period: period)
+        AuditLog.record!(
+          action: ATTEMPTED,
+          actor: user,
+          source: "admin",
+          event_category: "payroll",
+          outcome: "succeeded",
+          auditable: period,
+          metadata: {
+            request_id: attempt_id,
+            external_pay_period_id: period.external_pay_period_id,
+            requested_action: action.to_s,
+            requested_cutoff_at: target&.iso8601,
+            current_cutoff_at: period.cutoff_at.iso8601,
+            schedule_version: period.schedule_version,
+            reason: reason
+          }.compact
+        )
+      end
+      attempt_id
+    end
+
+    # Outcomes are written under the same shared fence lock as the attempt, so fence activation
+    # (exclusive lock) can never see an attempt, then have its outcome commit part-way through the
+    # inventory. Not a fence check: an outcome must be recorded even if the fence went up meanwhile.
+    # `request_id` is the attempt's own id; it is the only thing that lets this outcome clear that attempt.
+    def audit!(user, action, target, reason, outcome, attempt_id: nil, change: nil, error: nil, uncertain: false)
+      ActiveRecord::Base.transaction do
+        PeriodOwnershipFence.acquire_shared_lock!
+        AuditLog.record!(
+          action: REQUESTED,
+          actor: user,
+          source: "admin",
+          event_category: "payroll",
+          outcome: outcome,
+          auditable: period,
+          metadata: {
+            request_id: attempt_id,
+            external_pay_period_id: period.external_pay_period_id,
+            requested_action: action.to_s,
+            requested_cutoff_at: target&.iso8601,
+            current_cutoff_at: period.cutoff_at.iso8601,
+            schedule_version: period.schedule_version,
+            reason: reason,
+            cornerstone_override_id: change&.fetch("override_id", nil),
+            cornerstone_cutoff_at: change&.fetch("cutoff_at", nil),
+            cornerstone_schedule_version: change&.dig("publication", "schedule_version"),
+            delivery_uncertain: uncertain ? true : nil,
+            error: error
+          }.compact
+        )
+      end
     end
 
     def local(time)

@@ -14,6 +14,10 @@ module Api
             end_date: params[:end_date]
           ).call
           ReportExport.transaction do
+            ::Payroll::PeriodOwnershipFence.require_period_writable!(
+              start_date: Date.iso8601(report[:start_date].to_s),
+              end_date: Date.iso8601(report[:end_date].to_s)
+            )
             export = ReportExport.capture!(
               export_type: "payroll_time_summary",
               report: report,
@@ -42,6 +46,8 @@ module Api
             )
           end
           render json: report
+        rescue ::Payroll::PeriodOwnershipFence::PeriodOwnedByNative => e
+          render json: { error: e.message, code: e.code }.merge(e.details), status: e.status
         rescue ArgumentError => e
           render json: { error: e.message }, status: :unprocessable_entity
         rescue StandardError => e

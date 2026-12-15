@@ -68,6 +68,7 @@ module Payroll
       case destination_kind
       when "regular"
         period = PayrollCalendarPeriod.find_by!(external_pay_period_id: target_external_pay_period_id)
+        PeriodOwnershipFence.require_period_writable!(period: period)
         retryable = period.status == "failed" && period.next_finalization_attempt_at.present?
         eligible = period.status == "scheduled" || retryable
         unless eligible && period.start_date > settlement_case.origin_payroll_batch.end_date && (period.manual_lock? || period.cutoff_at > Time.current)

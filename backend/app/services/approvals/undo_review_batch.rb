@@ -41,6 +41,7 @@ module Approvals
         raise error("The 15 minutes to undo this approval have passed. Correct it in Timecards instead.", code: "undo_expired") unless @batch.undo_window_open?(@now)
 
         ensure_reviewable!(entries)
+        Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: entries.values.map(&:work_date))
         ensure_undoable!(items, entries)
         OvertimeResetAudit.around(entries.values, actor: @actor, except_ids: entries.keys,
                                   metadata: { review_batch_id: @batch.public_id, reason: "approval_undone" }) do

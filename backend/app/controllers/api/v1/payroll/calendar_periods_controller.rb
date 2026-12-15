@@ -48,6 +48,9 @@ module Api
           message = e.respond_to?(:record) ? e.record.errors.full_messages.join(", ") : e.message
           record_rejection(message)
           render json: { error: message }, status: :unprocessable_entity
+        rescue ::Payroll::PeriodOwnershipFence::PeriodOwnedByNative => e
+          record_rejection(e.message)
+          render json: { error: e.message, code: e.code }.merge(e.details), status: e.status
         rescue ::Payroll::CalendarPeriodPublisher::ConflictError => e
           record_rejection(e.message)
           render json: { error: e.message }, status: :conflict
@@ -61,7 +64,7 @@ module Api
 
         def record_rejection(message)
           ::Payroll::LockControl.record_rejection!(external_pay_period_id: params[:id], schedule_version: params[:schedule_version],
-            publication_id: params[:publication_id], error: message)
+            publication_id: params[:publication_id], error: message, cutoff_at: params[:cutoff_at], cutoff_source: params[:cutoff_source])
         end
 
         def find_period

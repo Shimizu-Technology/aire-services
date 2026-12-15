@@ -45,6 +45,7 @@ class EmployeeTimeChange
       raise Stale, "This shift changed. Reload it before reviewing." unless version.to_s.match?(/\A\d+\z/) && entry.lock_version == version.to_i
       original = entry.original_employee_change
       raise TimeClockService::ClockError, "There is no pending employee change to reject" unless entry.clock_entry? && original.present? && entry.pending_approval?
+      Payroll::PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date, original["work_date"] ])
       Payroll::AffectedOvertimeReview.around(entry, force: true) do
         before = capture(entry)
         entry.assign_attributes(original.slice(*FIELDS))

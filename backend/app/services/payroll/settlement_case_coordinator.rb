@@ -87,6 +87,7 @@ module Payroll
 
       def route_open_cases_to_period!(period)
         return unless routable_regular_period?(period)
+        return if PeriodOwnershipFence.period_fenced?(period: period, lock: "FOR SHARE")
 
         PayrollSettlementCase
           .where(status: "open", destination_kind: "unassigned", origin_reason: AUTO_ROUTE_REASONS)
@@ -415,7 +416,12 @@ module Payroll
             metadata: { origin_reason: reason, origin_payroll_batch_id: origin_batch.public_id }
           )
           next_period = next_regular_period(period)
-          route_to_period!(settlement_case, period: next_period, actor: actor, reason: "Next published regular payroll") if next_period && AUTO_ROUTE_REASONS.include?(reason)
+          # A native-owned (or boundary-spanning) successor is one AIRE can never finalize,
+          # so the case stays open and unassigned until a verified release or explicit routing.
+          if next_period && AUTO_ROUTE_REASONS.include?(reason) &&
+             !PeriodOwnershipFence.period_fenced?(period: next_period, lock: "FOR SHARE")
+            route_to_period!(settlement_case, period: next_period, actor: actor, reason: "Next published regular payroll")
+          end
         end
         settlement_case
       rescue ActiveRecord::RecordNotUnique

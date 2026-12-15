@@ -22,6 +22,7 @@ module Payroll
         AffectedOvertimeReview.around(entry, force: true) do
           before = audit_snapshot(entry)
           corrected, break_rows = normalized_attributes
+          PeriodOwnershipFence.require_work_dates_writable!(work_dates: [ entry.work_date, corrected[:work_date] ])
           entry.assign_attributes(corrected)
           if corrected[:end_time].present? && entry.active?
             entry.status = "completed"

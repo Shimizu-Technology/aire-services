@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "net/http"
+require "resolv"
 
 module Payroll
   class OutboxDispatcher
@@ -10,6 +11,19 @@ module Payroll
     READ_TIMEOUT = 10
     WRITE_TIMEOUT = 10
     CLAIM_TIMEOUT = 1.minute
+    # A best-effort bound, not a guarantee: the three socket timeouts are per operation, not a total request
+    # deadline, so a call can outlast their sum. A send is only started while its claim is younger than
+    # MAX_CLAIM_AGE_BEFORE_SEND; what actually keeps activation from racing a send is the send lock plus the
+    # durable SEND_STARTED record below, not this window.
+    SEND_BUDGET = (OPEN_TIMEOUT + WRITE_TIMEOUT + READ_TIMEOUT).seconds
+    MAX_CLAIM_AGE_BEFORE_SEND = CLAIM_TIMEOUT - SEND_BUDGET
+    # Durable send ledger (audit rows), written only for sends that can be post-boundary. SEND_STARTED is
+    # committed under the send lock immediately before the HTTP call and survives a lost database session.
+    # SEND_RESOLVED marks the attempt as definitively not applied (a refusal or a failure before the
+    # request left). An attempt that ended ambiguously (timeout after sending, a reset, a 5xx) is never
+    # resolved by a later failure; it ends when the event is delivered.
+    SEND_STARTED = "payroll_outbox_event.send_started"
+    SEND_RESOLVED = "payroll_outbox_event.send_resolved"
     ENQUEUE_RESERVATION_TIMEOUT = 5.minutes
     DELIVERY_BATCH_SIZE = 100
 
@@ -48,6 +62,7 @@ module Payroll
         PayrollOutboxEvent.transaction do
           event = PayrollOutboxEvent.lock.find(event_id)
           return unless event.delivery_status.in?(%w[pending failed])
+          return if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
           return if event.next_delivery_attempt_at.present? && event.next_delivery_attempt_at > now
           return if event.delivery_enqueued_until.present? && event.delivery_enqueued_until > now
 
@@ -67,11 +82,15 @@ module Payroll
 
     attr_reader :event_id, :now, :env, :client
 
-    def initialize(event_id:, now: Time.current, env: ENV, client: nil)
+    # `now` is the clock as of construction (production passes Time.current); `monotonic_clock` lets
+    # a spec move time between construction, the claim and the send without touching wall clocks.
+    def initialize(event_id:, now: Time.current, env: ENV, client: nil, monotonic_clock: nil)
       @event_id = event_id
       @now = now
       @env = env
       @client = client || method(:post_event)
+      @monotonic_clock = monotonic_clock || -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      @constructed_at_monotonic = @monotonic_clock.call
     end
 
     def call
@@ -80,7 +99,26 @@ module Payroll
       event = claim_event!
       return event if event.is_a?(Hash)
 
-      response = client.call(endpoint_uri, event.payload, request_headers(event))
+      response = with_send_lock(event) do |guarded|
+        # Re-checked under the send lock: the claim may have gone stale, or activation may have committed
+        # while this worker waited. Past this point activation cannot commit until the call below ends.
+        next claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
+        next fenced_result(event) if PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: nil)
+
+        uri = endpoint_uri
+        headers = request_headers(event)
+        record_send_started!(event) if guarded
+        begin
+          http_response = client.call(uri, event.payload, headers)
+        rescue StandardError => e
+          resolve_send!(event) if guarded && definitive_failure?(e)
+          raise
+        end
+        resolve_send!(event) if guarded && Integer(http_response.code).between?(400, 499)
+        http_response
+      end
+      return response if response.is_a?(Hash)
+
       status = Integer(response.code)
       unless status.between?(200, 299)
         raise DeliveryError.new("Cornerstone returned HTTP #{status}", response_status: status)
@@ -98,17 +136,110 @@ module Payroll
       PayrollOutboxEvent.transaction do
         event = PayrollOutboxEvent.lock.find(event_id)
         return { event_id: event.event_id, status: "delivered" } if event.delivery_status == "delivered"
-        return { event_id: event.event_id, status: "skipped" } unless due?(event)
+        if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
+          return { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
+        end
+        # Read under the event lock, not at construction: a worker that waited for this lock must
+        # not persist a claim that is already old. This persisted value is what fence activation
+        # reads, and the send deadline below is measured from this same instant.
+        claimed_at = current_time
+        return { event_id: event.event_id, status: "skipped" } unless due?(event, at: claimed_at)
 
         event.update!(
           delivery_attempts: event.delivery_attempts + 1,
-          last_delivery_attempt_at: now,
-          next_delivery_attempt_at: now + CLAIM_TIMEOUT,
+          last_delivery_attempt_at: claimed_at,
+          next_delivery_attempt_at: claimed_at + CLAIM_TIMEOUT,
           delivery_enqueued_until: nil
         )
         @attempt_claimed = true
+        @claimed_at = event.last_delivery_attempt_at
         event
       end
+    end
+
+    # Holds the shared send lock on one leased database connection from the final fence check until the
+    # send has ended (success, error or timeout), and releases it on that same connection. A period that
+    # ended before today (Guam) can never be on or after a boundary that activation accepts, so those
+    # sends skip it (and yield `false`). The lock is released if the session dies, so it is not the only
+    # protection: see SEND_STARTED.
+    def with_send_lock(event)
+      period = event.payroll_calendar_period
+      return yield(false) unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+
+      ActiveRecord::Base.connection_pool.with_connection do |connection|
+        begin
+          connection.execute("SELECT pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+          yield(true)
+        ensure
+          release_send_lock!(connection)
+        end
+      end
+    end
+
+    # Unlock on the same connection. If it cannot be confirmed (the call raised, or the server says this
+    # session did not hold the lock) the connection is discarded, so a stray lock can never outlive it.
+    def release_send_lock!(connection)
+      released = connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+      discard_connection(connection) unless released == true
+    rescue StandardError
+      discard_connection(connection)
+    end
+
+    def discard_connection(connection)
+      connection.disconnect!
+    rescue StandardError => e
+      Rails.logger.error("Outbox send lock connection could not be discarded: #{e.class}")
+    end
+
+    def record_send_started!(event)
+      record_send_ledger!(SEND_STARTED, event)
+    end
+
+    def resolve_send!(event)
+      record_send_ledger!(SEND_RESOLVED, event)
+    rescue StandardError => e
+      # Left unresolved on purpose: activation keeps refusing until a retry delivers the event.
+      Rails.logger.error("Outbox send could not be marked resolved: #{e.class}")
+    end
+
+    def record_send_ledger!(action, event)
+      AuditLog.record!(
+        action: action, actor: nil, actor_kind: "system", source: "system", event_category: "integration",
+        auditable: event, mark_domain_recorded: false,
+        metadata: { event_id: event.event_id, attempt: event.delivery_attempts, claimed_at: @claimed_at&.iso8601(6) }.compact
+      )
+    end
+
+    # Failures that prove the request never reached Cornerstone, or that it refused it. A timeout after
+    # sending, a reset, EOF or a 5xx may have been applied, so those stay unresolved.
+    def definitive_failure?(error)
+      case error
+      when ConfigurationError, Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
+           SocketError, Resolv::ResolvError
+        true
+      when DeliveryError then error.response_status.to_i.between?(400, 499)
+      else false
+      end
+    end
+
+    def fenced_result(event)
+      @attempt_claimed = false
+      { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
+    end
+
+    # `now` advanced by the time this worker has existed: a worker that waited (queue, event lock)
+    # before claiming persists the instant it actually claimed, not the instant it was built.
+    def current_time
+      now + (@monotonic_clock.call - @constructed_at_monotonic)
+    end
+
+    # The worker stalled between claiming and sending. The claim stays recorded (the retry
+    # backoff is the claim timeout), but nothing is sent: once the persisted claim is older than
+    # MAX_CLAIM_AGE_BEFORE_SEND no send can still finish inside CLAIM_TIMEOUT, which is when fence
+    # activation stops counting the claim as possibly outstanding.
+    def claim_expired_result(event)
+      @attempt_claimed = false
+      { event_id: event.event_id, status: "claim_expired" }
     end
 
     def record_delivery!(status)
@@ -129,9 +260,9 @@ module Payroll
       end
     end
 
-    def due?(event)
+    def due?(event, at: now)
       event.delivery_status.in?(%w[pending failed]) &&
-        (event.next_delivery_attempt_at.nil? || event.next_delivery_attempt_at <= now)
+        (event.next_delivery_attempt_at.nil? || event.next_delivery_attempt_at <= at)
     end
 
     def endpoint_uri

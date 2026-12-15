@@ -27,6 +27,7 @@ class TimeEntryReviewCorrection
 
     entry.with_lock do
       raise StaleEntryError, "This entry changed. Reload it before submitting the correction" unless entry.lock_version == version.to_i
+      Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: entry.work_date)
       before = snapshot
       case action
       when "end_clock" then end_clock!

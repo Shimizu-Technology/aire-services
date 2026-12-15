@@ -4,6 +4,8 @@ module Api
   module V1
     module Aire
       class KioskController < BaseController
+        include PeriodOwnershipFenceRescuable
+
         # A PIN is proved afresh even when the tablet already has a device token.
         def lock
           device = AireKioskAccessToken.device_from_token(params[:kiosk_access_token].to_s)

@@ -37,6 +37,7 @@ module Api
               replay: ->(_current_period, metadata) { serialize_finalization_replay(metadata) },
               status: :accepted
             ) do |locked_period, reason|
+              ::Payroll::PeriodOwnershipFence.require_period_writable!(period: locked_period)
               if !locked_period.manual_lock? && locked_period.cutoff_at > Time.current
                 raise ::Payroll::CockpitCommand::InvalidCommandError,
                       "This payroll period cannot be finalized before its cutoff"

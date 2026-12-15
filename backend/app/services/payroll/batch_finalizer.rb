@@ -56,6 +56,7 @@ module Payroll
         configure_lock_timeout!
         lock_publication_for_manual_finalization!
         lock_finalization!
+        PeriodOwnershipFence.require_period_writable!(start_date: start_date, end_date: end_date)
         validate_calendar_authority!
         reject_published_calendar! unless authorized_calendar?
         lock_source_ledger!

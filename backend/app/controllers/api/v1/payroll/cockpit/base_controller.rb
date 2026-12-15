@@ -6,6 +6,7 @@ module Api
       module Cockpit
         class BaseController < Api::V1::BaseController
           include PayrollCockpitAuthenticatable
+          include PeriodOwnershipFenceRescuable
 
           rescue_from ::Payroll::TimeEntryRevisionLedger::CoverageError,
                       ::Payroll::BatchBuilder::PolicyUnavailableError do |error|

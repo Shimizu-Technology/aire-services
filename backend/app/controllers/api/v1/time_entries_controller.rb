@@ -3,6 +3,8 @@
 module Api
   module V1
     class TimeEntriesController < BaseController
+      include PeriodOwnershipFenceRescuable
+
       PENDING_APPROVAL_SORTS = %w[work_date created_at employee hours approval_type category].freeze
       DELETE_LOCK_TIMEOUT = "5s"
       PAYROLL_BUSY_MESSAGE = "Payroll is working on this period right now. Try again in a minute.".freeze
@@ -119,6 +121,7 @@ module Api
         overlap_error = nil
         TimeEntry.transaction do
           ::Payroll::AffectedOvertimeReview.lock([ entry_owner.id ]) do
+            ::Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: @time_entry.work_date)
             overlap_error = TimeEntryOverlap.error_for(@time_entry, actor: current_user)
             raise ActiveRecord::Rollback if overlap_error
 
@@ -226,7 +229,11 @@ module Api
         overlap_error = nil
         @time_entry.transaction do
           ::Payroll::AffectedOvertimeReview.around(@time_entry, force: true) do
+            original_work_date = @time_entry.work_date_in_database || @time_entry.work_date
             @time_entry.assign_attributes(update_params)
+            ::Payroll::PeriodOwnershipFence.require_work_dates_writable!(
+              work_dates: [ original_work_date, @time_entry.work_date ]
+            )
             overlap_error = TimeEntryOverlap.error_for(@time_entry, actor: current_user)
             raise ActiveRecord::Rollback if overlap_error
 
@@ -321,6 +328,7 @@ module Api
             raise ActiveRecord::Rollback
           end
 
+          ::Payroll::PeriodOwnershipFence.require_work_date_writable!(work_date: @time_entry.work_date)
           ::Payroll::SettlementCaseCoordinator.record_deletion!(@time_entry, actor: current_user)
           @time_entry.destroy!
 

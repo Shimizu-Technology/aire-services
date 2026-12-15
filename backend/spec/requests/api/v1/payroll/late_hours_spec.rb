@@ -121,6 +121,53 @@ RSpec.describe "Payroll late-hours supplemental batches", type: :request do
     expect(origin.payroll_batch.reload.attributes).to eq(original)
   end
 
+  describe "period ownership fence" do
+    def seed_fence!(effective_on)
+      PayrollPeriodOwnershipFence.create!(
+        id: 1, source_key: "aire_services", source_connection_uuid: SecureRandom.uuid, state: "fenced",
+        native_effective_on: effective_on, activation_generation: 1, fence_nonce: SecureRandom.hex(16),
+        fenced_at: Time.current, accounted_at: Time.current, proof_checksum: Digest::SHA256.hexdigest("late-hours-fence"),
+        in_flight_accounting: {}, updated_by_user: actor
+      )
+    end
+
+    it "refuses a native origin and leaves no batch, case change or command receipt" do
+      approve!
+      body = payload
+      seed_fence!(origin.start_date)
+      case_before = held.reload.attributes
+
+      expect { claim!(body) }.not_to change { [ PayrollBatch.count, PayrollIntegrationCommand.count ] }
+
+      expect(response).to have_http_status(:conflict)
+      expect(json["code"]).to eq("period_owned_by_native_timekeeping")
+      expect(held.reload.attributes).to eq(case_before)
+    end
+
+    it "refuses a boundary-overlap origin before reading the command" do
+      seed_fence!(Date.new(2026, 12, 16))
+      overlapping = PayrollCalendarPeriod.new(start_date: Date.new(2026, 12, 10), end_date: Date.new(2026, 12, 20))
+
+      expect do
+        ActiveRecord::Base.transaction { Payroll::LateHours.new(period: overlapping, actor: actor).create!({}) }
+      end.to raise_error(Payroll::PeriodOwnershipFence::PeriodOwnedByNative) { |error|
+        expect(error.details[:ownership]).to eq("boundary_overlap")
+      }
+      expect(PayrollBatch.where("payload->>'purpose' = 'supplemental'")).not_to exist
+    end
+
+    it "still claims late hours from a legacy origin while the fence is active" do
+      approve!
+      body = payload
+      seed_fence!(origin.end_date + 1.day)
+
+      expect { claim!(body) }.to change(PayrollBatch, :count).by(1)
+
+      expect(response).to have_http_status(:created)
+      expect(held.reload.status).to eq("in_payroll")
+    end
+  end
+
   it "refuses an origin that has not locked before it waits for the finalization lock" do
     scheduled = create(:payroll_calendar_period, **payroll_calendar_at(database_clock + 20.days))
     # A late Lock now holds this period's row while it waits for this lock.
