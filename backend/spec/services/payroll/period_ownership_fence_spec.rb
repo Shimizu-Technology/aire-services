@@ -77,6 +77,12 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     SQL
   end
 
+  # A second database session with the exact parameters Rails connected with (host, port, user,
+  # password), so it works over the local socket and over TCP in CI.
+  def separate_pg_session
+    PG.connect(ActiveRecord::Base.connection.raw_connection.conninfo_hash.reject { |_key, value| value.nil? || value == "" })
+  end
+
   def wait_until(timeout: 5)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
     until yield
@@ -1187,23 +1193,57 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
       end
 
-      it "never casts an unvalidated rejected schedule_version to a SQL integer" do
+      # Same cutoff and source as the request: only the version makes these rows invalid evidence.
+      def reject_out_of_range(period)
+        [ 2_147_483_648, 9_999_999_999, "999999999999999999", "99999999999999999999999", 0, -1, "abc", "" ].each do |bad|
+          reject(period, version: bad, cutoff_at: requested_at, cutoff_source: "override")
+        end
+      end
+
+      it "bounds schedule versions to what the publisher accepts" do
+        expect(Payroll::LockControl.safe_version(1)).to eq(1)
+        expect(Payroll::LockControl.safe_version(2_147_483_647)).to eq(2_147_483_647)
+        [ 2_147_483_648, 9_999_999_999, 0, -1, "abc", "", nil ].each { |bad| expect(Payroll::LockControl.safe_version(bad)).to be_nil, bad.inspect }
+      end
+
+      it "never treats an out-of-range or malformed rejected schedule_version as evidence for an unconfirmed request (Inventory)" do
         period = period_after_boundary
         attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
-        [ "999999999999999999", "99999999999999999999999", "abc", "" ].each do |bad|
-          AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: period,
-            event_category: "payroll", outcome: "failed", occurred_at: now - 5.minutes,
-            metadata: { schedule_version: bad, error: "bad version", cutoff_at: (now + 4.days).iso8601, cutoff_source: "override" })
-        end
+        reject_out_of_range(period)
+
+        # No succeeded request exists, so LockControl has no pending change: the count comes from the
+        # unconfirmed-request lookup alone.
+        expect(Payroll::LockControl.new(period: period, now: now).state[:pending_change]).to be_nil
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
 
-        # A version out of integer range must not break the pending-change lookup either.
+        # Control: a valid newer version with the same cutoff and source is still evidence.
+        reject(period, version: 2, cutoff_at: requested_at, cutoff_source: "override")
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "never treats an out-of-range or malformed rejected schedule_version as evidence for a pending change (LockControl)" do
+        period = period_after_boundary
         AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
           outcome: "succeeded", occurred_at: now - 20.minutes,
           metadata: { requested_action: "change", cornerstone_schedule_version: period.schedule_version + 1,
-                      cornerstone_cutoff_at: (now + 6.days).iso8601 })
+                      cornerstone_cutoff_at: requested_at })
+        reject_out_of_range(period)
+
         expect { Payroll::LockControl.new(period: period, now: now).state }.not_to raise_error
+        expect(Payroll::LockControl.new(period: period, now: now).state.dig(:pending_change, :state)).to eq("pending")
+
+        # Control: a valid newer version with the same cutoff and source is still evidence.
+        reject(period, version: period.schedule_version + 1, cutoff_at: requested_at, cutoff_source: "override")
         expect(Payroll::LockControl.new(period: period, now: now).state.dig(:pending_change, :state)).to eq("rejected")
+      end
+
+      it "keeps a request recorded against an out-of-range schedule_version counted, without a SQL integer cast" do
+        period = period_after_boundary
+        attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 9_999_999_999)
+        publish(period, version: 2, cutoff_at: requested_at)
+        reject(period, version: 2, cutoff_at: requested_at)
+
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
       end
 
       it "measures a publication against when the request was made, not when a deferred outcome was recorded" do
@@ -1345,7 +1385,29 @@ RSpec.describe Payroll::PeriodOwnershipFence do
             expect(result).to include(status: "failed")
             expect(later_count).to eq(1), error.name
           end
-          expect(actions.uniq).to eq([ "send_started" ])
+          # Each attempt records that it ended, but ambiguously: that does not clear it while the event is undelivered.
+          expect(actions).to eq(%w[send_started send_resolved] * 3)
+          expect(resolutions).to eq(%w[ambiguous] * 3)
+        end
+
+        def resolutions
+          AuditLog.where(auditable: event, action: Payroll::OutboxDispatcher::SEND_RESOLVED).order(:id).map { |row| row.metadata["resolution"] }
+        end
+
+        it "resolves its own attempt as delivered when the send succeeds" do
+          expect(ledger_dispatch(client)).to include(status: "delivered")
+          expect(actions).to eq(%w[send_started send_resolved])
+          expect(resolutions).to eq(%w[delivered])
+          expect(later_count).to eq(0)
+        end
+
+        it "treats an old resolution row with no resolution as definitive (rows written before resolutions were recorded)" do
+          ledger = { actor: nil, actor_kind: "system", source: "system", event_category: "integration", auditable: event }
+          AuditLog.record!(action: Payroll::OutboxDispatcher::SEND_STARTED, metadata: { event_id: event.event_id, attempt: 1 }, **ledger)
+          expect(later_count).to eq(1)
+
+          AuditLog.record!(action: Payroll::OutboxDispatcher::SEND_RESOLVED, metadata: { event_id: event.event_id, attempt: 1 }, **ledger)
+          expect(later_count).to eq(0)
         end
 
         it "records a 5xx as unresolved but resolves a 4xx refusal and failures before the request left" do
@@ -1356,6 +1418,84 @@ RSpec.describe Payroll::PeriodOwnershipFence do
           AuditLog.where(auditable: event).count # (started rows stay; a resolved row only matches its own attempt)
           expect(ledger_dispatch(->(*_args) { Struct.new(:code).new("422") })).to include(status: "failed")
           expect(later_count).to eq(1) # attempt 1 (the 503) is still unresolved: a later refusal does not clear it
+          expect(resolutions).to eq(%w[ambiguous refused])
+        end
+
+        describe "operator reconciliation" do
+          let(:reconciliation) { Payroll::OutboxSendReconciliation }
+
+          def reconcile!(attempt: 1, actor: admin, reason: "Cornerstone has no receipt for this event; worker host was replaced",
+                         at: Time.current + 1.hour, target: event, native_effective_on: effective_on)
+            reconciliation.reconcile!(event_id: target.event_id, attempt: attempt, actor: actor, reason: reason,
+                                      native_effective_on: native_effective_on, now: at)
+          end
+
+          before do
+            # Repeated definitive refusals after an ambiguous attempt: nothing will ever deliver the event.
+            ledger_dispatch(->(*_args) { Struct.new(:code).new("503") })
+            PayrollOutboxEvent.where(id: event.id).update_all(delivery_status: "pending", next_delivery_attempt_at: nil)
+            ledger_dispatch(->(*_args) { Struct.new(:code).new("422") })
+          end
+
+          it "lists the blocking attempt and clears it only through an audited, reasoned operator step" do
+            expect(later_count).to eq(1)
+            expect(reconciliation.outstanding(native_effective_on: effective_on))
+              .to contain_exactly(hash_including(event_id: event.event_id, attempt: 1, prior_resolution: "ambiguous", delivery_status: "failed"))
+
+            entry = reconcile!
+            expect(entry).to have_attributes(action: Payroll::OutboxDispatcher::SEND_RESOLVED, user_id: admin.id, actor_kind: "user", source: "admin")
+            expect(entry.metadata).to include("attempt" => 1, "resolution" => "reconciled", "prior_resolution" => "ambiguous",
+                                              "native_effective_on" => effective_on.iso8601,
+                                              "reason" => a_string_including("no receipt"))
+            expect(later_count).to eq(0)
+            expect(reconciliation.outstanding(native_effective_on: effective_on)).to be_empty
+
+            expect { reconcile! }.to raise_error(Payroll::OutboxSendReconciliation::Error, /no unresolved send_started/)
+          end
+
+          it "refuses without a reason, a payroll administrator, a real attempt, or enough age" do
+            error = Payroll::OutboxSendReconciliation::Error
+            expect { reconcile!(reason: "  ") }.to raise_error(error, /reason is required/)
+            expect { reconcile!(actor: employee) }.to raise_error(error, /payroll administrator/)
+            expect { reconcile!(actor: nil) }.to raise_error(error, /payroll administrator/)
+            expect { reconcile!(attempt: "one") }.to raise_error(error, /positive whole number/)
+            expect { reconcile!(attempt: 2) }.to raise_error(error, /no unresolved send_started/) # the 422 resolved itself
+            expect { reconcile!(attempt: 9) }.to raise_error(error, /no unresolved send_started/)
+            expect { reconcile!(at: Time.current + 1.minute) }.to raise_error(error, /may still be sending/)
+            expect { reconcile!(native_effective_on: nil) }.to raise_error(error, /native_effective_on must be an ISO date/)
+            expect { reconcile!(native_effective_on: "2026-13-01") }.to raise_error(error, /native_effective_on must be an ISO date/)
+            expect(later_count).to eq(1)
+          end
+
+          it "refuses a pre-boundary attempt and appends no audit row" do
+            pre_boundary = period_after_boundary(external_id: "dec-a", start_date: "2026-12-01", end_date: "2026-12-15",
+              pay_date: "2026-12-31", cutoff_at: guam.local(2026, 12, 24, 17))
+            pre_event = PayrollOutboxEvent.create!(payroll_calendar_period: pre_boundary, event_type: "payroll_batch.finalized",
+              occurred_at: now, payload: { event_type: "payroll_batch.finalized" })
+            # An unresolved attempt on a period that ends before the boundary (activation never counts it).
+            AuditLog.record!(action: Payroll::OutboxDispatcher::SEND_STARTED, actor: nil, actor_kind: "system", source: "system",
+              event_category: "integration", auditable: pre_event, occurred_at: Time.current - 1.hour,
+              metadata: { event_id: pre_event.event_id, attempt: 1 })
+            error = Payroll::OutboxSendReconciliation::Error
+
+            audit_rows = AuditLog.count
+            expect { reconcile!(target: pre_event) }.to raise_error(error, /on or after #{effective_on.iso8601}/)
+            # The same rule against the boundary: an event whose period ends before a later effective date is refused too.
+            expect { reconcile!(native_effective_on: Date.new(2027, 1, 1)) }.to raise_error(error, /on or after 2027-01-01/)
+            expect(AuditLog.count).to eq(audit_rows)
+            expect(later_count).to eq(1)
+          end
+
+          it "refuses while a worker holds the send lock" do
+            # A separate session: transactional examples share one connection across threads.
+            worker = separate_pg_session
+            worker.exec("SELECT pg_advisory_lock_shared(#{described_class::SEND_LOCK_KEY})")
+
+            expect { reconcile! }.to raise_error(Payroll::OutboxSendReconciliation::Error, /send is in progress/)
+            expect(later_count).to eq(1)
+          ensure
+            worker&.close
+          end
         end
 
         it "resolves an attempt that failed definitively and has nothing earlier outstanding" do
@@ -1402,8 +1542,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         end
 
         it "still releases and discards when taking the lock fails, and sends nothing" do
-          allow(connection).to receive(:execute).and_call_original
-          allow(connection).to receive(:execute).with(/pg_advisory_lock_shared/).and_raise(ActiveRecord::StatementInvalid, "cancelled")
+          allow(connection).to receive(:select_value).with(/pg_advisory_lock_shared/).and_raise(ActiveRecord::StatementInvalid, "cancelled")
           allow(connection).to receive(:select_value).with(/pg_advisory_unlock_shared/).and_return(false)
           expect(connection).to receive(:disconnect!)
 
@@ -1643,9 +1782,11 @@ RSpec.describe Payroll::PeriodOwnershipFence do
           payload: { event_type: "payroll_batch.finalized" })
       end
 
-      def run_worker(dispatcher, results)
+      def run_worker(dispatcher, results, query_cache: false)
         Thread.new do
-          ActiveRecord::Base.connection_pool.with_connection { results << dispatcher.call }
+          ActiveRecord::Base.connection_pool.with_connection do
+            results << (query_cache ? ActiveRecord::Base.cache { dispatcher.call } : dispatcher.call)
+          end
         rescue StandardError => e
           results << e
         end
@@ -1723,6 +1864,143 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         retry_client = ->(*_args) { Struct.new(:code).new("200") }
         Payroll::OutboxDispatcher.new(event_id: event.id, now: now, env: env, client: retry_client).call
         expect(event.reload.delivery_status).to eq("delivered")
+        expect(activate_jan!(account: true).fence.state).to eq("fenced")
+      end
+
+      def ledger_actions
+        AuditLog.where(auditable: event, action: [ Payroll::OutboxDispatcher::SEND_STARTED, Payroll::OutboxDispatcher::SEND_RESOLVED ])
+                .order(:id).map { |row| [ row.action.split(".").last, row.metadata["resolution"] ].compact.join(":") }
+      end
+
+      it "writes no SEND_STARTED and sends nothing when its session is replaced between the send lock and the ledger write" do
+        paused = Queue.new
+        resume = Queue.new
+        results = Queue.new
+        pids = {}
+        client = ->(*_args) { sent << :request; Struct.new(:code).new("200") }
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:record_send_started!).and_wrap_original do |original, *args|
+          connection = ActiveRecord::Base.connection
+          pids[:locked] = connection.select_value("SELECT pg_backend_pid()")
+          # What Rails does silently when a retryable statement (BEGIN, some reads) finds the session gone.
+          connection.reconnect!
+          pids[:current] = connection.select_value("SELECT pg_backend_pid()")
+          paused << :paused
+          resume.pop(timeout: 10)
+          original.call(*args)
+        end
+        worker = run_worker(dispatcher, results)
+
+        begin
+          expect(paused.pop(timeout: 10)).to eq(:paused)
+          expect(pids[:current]).not_to eq(pids[:locked])
+          expect(wait_until { send_lock_holders.zero? }).to be(true) # the old session took the lock with it
+          # Claimed ten minutes ago, no lock held, nothing in the ledger: activation commits.
+          expect(activate_jan!(account: true).fence.state).to eq("fenced")
+
+          resume << :go
+          expect(results.pop(timeout: 10)).to include(status: "failed", error: a_string_including("send lock"))
+        ensure
+          resume << :go
+          stop(worker)
+        end
+
+        expect(sent.size).to eq(0)
+        expect(ledger_actions).to be_empty # the insert rolled back: it ran on a session without the lock
+        expect(event.reload).to have_attributes(delivery_status: "failed", delivered_at: nil)
+      end
+
+      it "does not call the client, and resolves its attempt as not sent, when its session is replaced after the ledger write" do
+        results = Queue.new
+        client = ->(*_args) { sent << :request; Struct.new(:code).new("200") }
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:record_send_started!).and_wrap_original do |original, *args|
+          original.call(*args).tap { ActiveRecord::Base.connection.reconnect! }
+        end
+        worker = run_worker(dispatcher, results, query_cache: true)
+
+        begin
+          expect(results.pop(timeout: 10)).to include(status: "failed", error: a_string_including("send lock"))
+        ensure
+          stop(worker)
+        end
+
+        expect(sent.size).to eq(0)
+        expect(ledger_actions).to eq(%w[send_started send_resolved:not_sent])
+        expect(Payroll::PeriodOwnershipFence::Inventory.outbox_sends_possibly_outstanding_count(jan_effective_on, now: now + 10.minutes)).to eq(0)
+      end
+
+      it "checks the lock against PostgreSQL, not the query cache, before the HTTP call" do
+        results = Queue.new
+        lock_checks = Queue.new
+        client = ->(*_args) { sent << :request; Struct.new(:code).new("200") }
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:record_send_started!).and_wrap_original do |original, *args|
+          original.call(*args).tap do
+            # The lock is lost while the session stays the same, so only a fresh read of pg_locks can tell.
+            connection = ActiveRecord::Base.connection
+            connection.uncached { connection.select_value("SELECT pg_advisory_unlock_shared(#{described_class::SEND_LOCK_KEY})") }
+          end
+        end
+        subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
+          lock_checks << payload.fetch(:cached, false) if payload[:sql].to_s.include?("FROM pg_locks")
+        end
+        worker = run_worker(dispatcher, results, query_cache: true)
+
+        begin
+          expect(results.pop(timeout: 10)).to include(status: "failed", error: a_string_including("send lock"))
+        ensure
+          ActiveSupport::Notifications.unsubscribe(subscriber)
+          stop(worker)
+        end
+
+        checks = Array.new(lock_checks.size) { lock_checks.pop }
+        expect(checks).to eq([ false, false ]) # both ownership checks reached PostgreSQL
+        expect(sent.size).to eq(0)
+        expect(ledger_actions).to eq(%w[send_started send_resolved:not_sent])
+      end
+
+      it "keeps refusing while an earlier attempt may still send, even after a retry delivers the event, until that attempt resolves" do
+        in_call = Queue.new
+        finish = Queue.new
+        results = Queue.new
+        worker_pid = nil
+        client_a = lambda do |*_args|
+          worker_pid = ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+          in_call << :sending
+          finish.pop(timeout: 10)
+          sent << :a
+          Struct.new(:code).new("200")
+        end
+        worker_a = run_worker(Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client_a), results)
+
+        begin
+          expect(in_call.pop(timeout: 10)).to eq(:sending)
+          # A's session dies mid-call, so its lock is gone, but A itself is still running.
+          ActiveRecord::Base.connection.select_value("SELECT pg_terminate_backend(#{worker_pid})")
+          expect(wait_until { send_lock_holders.zero? }).to be(true)
+
+          # A's claim has expired, so retry B claims and delivers the same event.
+          client_b = ->(*_args) { sent << :b; Struct.new(:code).new("200") }
+          expect(Payroll::OutboxDispatcher.new(event_id: event.id, now: now, env: env, client: client_b).call).to include(status: "delivered")
+          expect(event.reload.delivery_status).to eq("delivered")
+          expect(ledger_actions).to eq(%w[send_started send_started send_resolved:delivered])
+
+          expect { activate_jan!(account: true) }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+            expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
+            expect(error.details[:outstanding_sends]).to eq(1) # A's attempt, though the event is delivered
+            expect(error.message).to include("new request_id")
+          end
+          expect(PayrollPeriodOwnershipFence.count).to eq(0)
+
+          finish << :done
+          expect(results.pop(timeout: 10)).to include(status: "delivered")
+        ensure
+          finish << :done
+          stop(worker_a)
+        end
+
+        expect(ledger_actions).to eq(%w[send_started send_started send_resolved:delivered send_resolved:delivered])
         expect(activate_jan!(account: true).fence.state).to eq("fenced")
       end
 

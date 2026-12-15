@@ -302,7 +302,7 @@ module Payroll
         unless PeriodOwnershipFence.try_exclusive_send_lock!
           error = Error.new(
             "post_boundary_delivery_in_flight",
-            "AIRE is sending a finalized-batch event to Cornerstone Payroll right now. Retry once the delivery finishes.",
+            "AIRE is sending a finalized-batch event to Cornerstone Payroll right now. Once the delivery finishes, retry with a new request_id (the same request_id replays this refusal).",
             status: :conflict,
             details: { reason: "send_in_progress" }
           )
@@ -324,7 +324,7 @@ module Payroll
         if outstanding_sends.positive?
           error = Error.new(
             "post_boundary_delivery_in_flight",
-            "AIRE may still be sending #{outstanding_sends} finalized-batch #{outstanding_sends == 1 ? 'event' : 'events'} for pay periods on or after #{parsed[:native_effective_on].iso8601}. Retry once the delivery attempt finishes.",
+            "AIRE may still be sending #{outstanding_sends} finalized-batch #{outstanding_sends == 1 ? 'event' : 'events'} for pay periods on or after #{parsed[:native_effective_on].iso8601}. Once every attempt has finished (or been reconciled), retry with a new request_id (the same request_id replays this refusal).",
             status: :conflict,
             details: { outstanding_sends: outstanding_sends }
           )

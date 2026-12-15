@@ -18,16 +18,23 @@ module Payroll
     SEND_BUDGET = (OPEN_TIMEOUT + WRITE_TIMEOUT + READ_TIMEOUT).seconds
     MAX_CLAIM_AGE_BEFORE_SEND = CLAIM_TIMEOUT - SEND_BUDGET
     # Durable send ledger (audit rows), written only for sends that can be post-boundary. SEND_STARTED is
-    # committed under the send lock immediately before the HTTP call and survives a lost database session.
-    # SEND_RESOLVED marks the attempt as definitively not applied (a refusal or a failure before the
-    # request left). An attempt that ended ambiguously (timeout after sending, a reset, a 5xx) is never
-    # resolved by a later failure; it ends when the event is delivered.
+    # committed under the send lock, on the backend that holds it, immediately before the HTTP call, and
+    # survives a lost database session. Every attempt that ends records SEND_RESOLVED for its own attempt
+    # number with a `resolution`: delivered, refused (4xx), not_sent (a failure before the request left)
+    # or ambiguous (a timeout after sending, a reset, a 5xx). An ambiguous attempt still counts until the
+    # event is delivered; an attempt with no SEND_RESOLVED at all (still running, or its worker died)
+    # counts until it resolves or an operator reconciles it (OutboxSendReconciliation), even once another
+    # attempt has delivered the event.
     SEND_STARTED = "payroll_outbox_event.send_started"
     SEND_RESOLVED = "payroll_outbox_event.send_resolved"
+    # A resolution that does not prove the request is over at Cornerstone; it ends when the event is delivered.
+    AMBIGUOUS_RESOLUTION = "ambiguous"
     ENQUEUE_RESERVATION_TIMEOUT = 5.minutes
     DELIVERY_BATCH_SIZE = 100
 
     class ConfigurationError < StandardError; end
+    # The send lock's database session was lost (a reconnect replaced it), so activation may have committed.
+    class SendLockLost < StandardError; end
     class DeliveryError < StandardError
       attr_reader :response_status
 
@@ -99,7 +106,8 @@ module Payroll
       event = claim_event!
       return event if event.is_a?(Hash)
 
-      response = with_send_lock(event) do |guarded|
+      response = with_send_lock(event) do |lock_connection|
+        guarded = !lock_connection.nil?
         # Re-checked under the send lock: the claim may have gone stale, or activation may have committed
         # while this worker waited. Past this point activation cannot commit until the call below ends.
         next claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
@@ -107,14 +115,24 @@ module Payroll
 
         uri = endpoint_uri
         headers = request_headers(event)
-        record_send_started!(event) if guarded
+        if guarded
+          record_send_started!(event, lock_connection)
+          # A statement since the ledger commit may have reconnected silently: send only from the backend
+          # that still holds the lock, so the checks above still stand.
+          begin
+            verify_send_lock!(lock_connection)
+          rescue StandardError
+            resolve_send!(event, "not_sent")
+            raise
+          end
+        end
         begin
           http_response = client.call(uri, event.payload, headers)
         rescue StandardError => e
-          resolve_send!(event) if guarded && definitive_failure?(e)
+          resolve_send!(event, failure_resolution(e)) if guarded
           raise
         end
-        resolve_send!(event) if guarded && Integer(http_response.code).between?(400, 499)
+        resolve_send!(event, response_resolution(http_response)) if guarded
         http_response
       end
       return response if response.is_a?(Hash)
@@ -160,26 +178,47 @@ module Payroll
     # Holds the shared send lock on one leased database connection from the final fence check until the
     # send has ended (success, error or timeout), and releases it on that same connection. A period that
     # ended before today (Guam) can never be on or after a boundary that activation accepts, so those
-    # sends skip it (and yield `false`). The lock is released if the session dies, so it is not the only
-    # protection: see SEND_STARTED.
+    # sends skip it (and yield nil). The lock is released if the session dies, so it is not the only
+    # protection: see SEND_STARTED. The backend that took the lock is remembered, because a reconnect
+    # keeps the same connection object but starts a new session that holds no lock.
     def with_send_lock(event)
       period = event.payroll_calendar_period
-      return yield(false) unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+      return yield(nil) unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
 
       ActiveRecord::Base.connection_pool.with_connection do |connection|
         begin
-          connection.execute("SELECT pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
-          yield(true)
+          # One statement, so the PID is the session that was granted the lock. Lock statements bypass the
+          # query cache (here, in verify_send_lock! and release_send_lock!): each must reach PostgreSQL.
+          @send_lock_pid = connection.uncached do
+            connection.select_value("SELECT pg_backend_pid() FROM pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY}) AS locked")
+          end
+          yield(connection)
         ensure
           release_send_lock!(connection)
         end
       end
     end
 
+    # Raises SendLockLost unless this connection is still the session that took the send lock and that
+    # session still holds it. A silent reconnect (Rails retries BEGIN and some reads) changes the backend.
+    def verify_send_lock!(connection)
+      pid, held = connection.uncached { connection.select_rows(<<~SQL.squish).first }
+        SELECT pg_backend_pid(), EXISTS (
+          SELECT 1 FROM pg_locks
+          WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted AND mode = 'ShareLock'
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND classid = 0 AND objid = #{PeriodOwnershipFence::SEND_LOCK_KEY} AND objsubid = 1
+        )
+      SQL
+      return if @send_lock_pid && pid == @send_lock_pid && held
+
+      raise SendLockLost, "The outbox send lock's database session was lost; nothing was sent"
+    end
+
     # Unlock on the same connection. If it cannot be confirmed (the call raised, or the server says this
     # session did not hold the lock) the connection is discarded, so a stray lock can never outlive it.
     def release_send_lock!(connection)
-      released = connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+      released = connection.uncached { connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})") }
       discard_connection(connection) unless released == true
     rescue StandardError
       discard_connection(connection)
@@ -191,34 +230,52 @@ module Payroll
       Rails.logger.error("Outbox send lock connection could not be discarded: #{e.class}")
     end
 
-    def record_send_started!(event)
-      record_send_ledger!(SEND_STARTED, event)
+    # Commits SEND_STARTED in one transaction on the lock connection, and checks the lock after the insert:
+    # once a transaction has written, Rails never retries it on a new session, so a passing check proves
+    # BEGIN, the insert and the check all ran on the backend that holds the lock. Otherwise it rolls back.
+    def record_send_started!(event, connection)
+      raise SendLockLost, "The audit log is not on the send lock connection" unless AuditLog.connection_pool.active_connection.equal?(connection)
+
+      connection.transaction(requires_new: true) do
+        record_send_ledger!(SEND_STARTED, event)
+        verify_send_lock!(connection)
+      end
     end
 
-    def resolve_send!(event)
-      record_send_ledger!(SEND_RESOLVED, event)
+    def resolve_send!(event, resolution)
+      record_send_ledger!(SEND_RESOLVED, event, resolution: resolution)
     rescue StandardError => e
-      # Left unresolved on purpose: activation keeps refusing until a retry delivers the event.
+      # Left unresolved on purpose: activation keeps refusing until this attempt is reconciled.
       Rails.logger.error("Outbox send could not be marked resolved: #{e.class}")
     end
 
-    def record_send_ledger!(action, event)
+    def record_send_ledger!(action, event, resolution: nil)
       AuditLog.record!(
         action: action, actor: nil, actor_kind: "system", source: "system", event_category: "integration",
         auditable: event, mark_domain_recorded: false,
-        metadata: { event_id: event.event_id, attempt: event.delivery_attempts, claimed_at: @claimed_at&.iso8601(6) }.compact
+        metadata: { event_id: event.event_id, attempt: event.delivery_attempts, claimed_at: @claimed_at&.iso8601(6), resolution: resolution }.compact
       )
     end
 
+    def response_resolution(http_response)
+      case Integer(http_response.code)
+      when 200..299 then "delivered"
+      when 400..499 then "refused"
+      else AMBIGUOUS_RESOLUTION
+      end
+    rescue ArgumentError, TypeError
+      AMBIGUOUS_RESOLUTION
+    end
+
     # Failures that prove the request never reached Cornerstone, or that it refused it. A timeout after
-    # sending, a reset, EOF or a 5xx may have been applied, so those stay unresolved.
-    def definitive_failure?(error)
+    # sending, a reset, EOF or a 5xx may have been applied, so those are ambiguous.
+    def failure_resolution(error)
       case error
       when ConfigurationError, Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
            SocketError, Resolv::ResolvError
-        true
-      when DeliveryError then error.response_status.to_i.between?(400, 499)
-      else false
+        "not_sent"
+      when DeliveryError then error.response_status.to_i.between?(400, 499) ? "refused" : AMBIGUOUS_RESOLUTION
+      else AMBIGUOUS_RESOLUTION
       end
     end
 
