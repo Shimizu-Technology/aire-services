@@ -151,8 +151,18 @@ RSpec.describe "Api::V1::Admin::PayrollPeriodOwnershipFences", type: :request do
       end
       expect(PayrollPeriodOwnershipFenceEvent.count).to eq(0)
 
+      # With unaccounted work present, an omitted key behaves as false (409) and only an explicit true succeeds.
+      ReportExport.create!(export_type: "payroll_time_summary", readiness_status: "complete", state: "active",
+        start_date: effective_on, end_date: effective_on + 15.days, checksum: Digest::SHA256.hexdigest("summary"),
+        generated_at: now, last_downloaded_at: now)
       post "/api/v1/admin/payroll_period_ownership_fence/activate",
            params: { request_id: SecureRandom.uuid, reason: "Omitted", external_fence_request: fence_request },
+           headers: auth_headers(admin), as: :json
+      expect(response).to have_http_status(:conflict)
+      expect(json["code"]).to eq("external_in_flight_unaccounted")
+
+      post "/api/v1/admin/payroll_period_ownership_fence/activate",
+           params: { request_id: SecureRandom.uuid, reason: "Explicit", account_for_in_flight: true, external_fence_request: fence_request },
            headers: auth_headers(admin), as: :json
       expect(response).to have_http_status(:created)
     end

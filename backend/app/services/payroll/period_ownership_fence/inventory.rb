@@ -133,18 +133,28 @@ module Payroll
         end
       end
 
-      # Requests whose outcome AIRE never confirmed: every deferred one (Cornerstone's answer
-      # was not seen), and every ATTEMPTED record whose own outcome row was never recorded (the
-      # request is in flight, or the process died before recording one). An attempt is answered
-      # only by an outcome carrying its exact request_id, never by another request's outcome.
-      # Attempts and outcomes come from ONE statement so a single read cannot straddle a commit.
-      # Each request is judged on its own: a newer expired request cannot hide an older live one.
+      # A request to judge, with the instant it was MADE. A deferred or uncertain outcome is recorded
+      # when the call gave up (up to the HTTP timeout later), but a publication that arrives while the
+      # call was still open answers the request, so everything is measured from the attempt.
+      UnconfirmedRequest = Struct.new(:row, :since)
+
+      # Requests whose outcome AIRE never confirmed: every deferred one (Cornerstone's answer was not
+      # seen), every outcome marked delivery-uncertain (a transport failure after which Cornerstone may
+      # still have committed it; only Cornerstone's own refusal is certain), and every ATTEMPTED record
+      # whose own outcome row was never recorded (in flight, or the process died). An attempt is answered
+      # only by an outcome carrying its exact request_id, never by another request's outcome. Attempts and
+      # outcomes come from ONE statement so a single read cannot straddle a commit. Each request is judged
+      # on its own: a newer expired request cannot hide an older one that is still live.
       def unconfirmed_requests(period)
         rows = AuditLog.where(action: [ LockControl::ATTEMPTED, LockControl::REQUESTED ], auditable: period).to_a
         outcomes, attempts = rows.partition { |row| row.action == LockControl::REQUESTED }
+        made_at = attempts.filter_map { |attempt| (id = request_id_of(attempt)) && [ id, attempt.occurred_at ] }.to_h
         answered = outcomes.filter_map { |row| request_id_of(row) }.to_set
         unanswered = attempts.reject { |attempt| (id = request_id_of(attempt)) && answered.include?(id) }
-        outcomes.select { |row| row.outcome == "deferred" } + unanswered
+
+        unconfirmed = outcomes.select { |row| row.outcome == "deferred" || row.metadata.is_a?(Hash) && row.metadata["delivery_uncertain"] }
+        unconfirmed.map { |row| UnconfirmedRequest.new(row, made_at.fetch(request_id_of(row), row.occurred_at)) } +
+          unanswered.map { |attempt| UnconfirmedRequest.new(attempt, attempt.occurred_at) }
       end
 
       def request_id_of(row)
@@ -157,15 +167,20 @@ module Payroll
       def unconfirmed_request_unresolved?(period, request, now:)
         return false if deferred_request_expired?(period, request, now: now)
 
-        requested_against = request.metadata.is_a?(Hash) ? request.metadata["schedule_version"] : nil
+        metadata = request.row.metadata.is_a?(Hash) ? request.row.metadata : {}
+        requested_against = metadata["schedule_version"]
         revisions = PayrollCalendarPeriodRevision
           .where(payroll_calendar_period_id: period.id)
-          .where("created_at > ?", request.occurred_at)
+          .where("created_at > ?", request.since)
         revisions = revisions.where("schedule_version > ?", requested_against.to_i) if requested_against
-        rejections = AuditLog
-          .where(action: LockControl::REJECTED, auditable: period)
-          .where("occurred_at > ?", request.occurred_at)
-        rejections = rejections.where("(metadata->>'schedule_version')::integer > ?", requested_against.to_i) if requested_against
+        # Versions in audit metadata are not trusted: compare in Ruby, never through a SQL integer cast.
+        rejections = AuditLog.where(action: LockControl::REJECTED, auditable: period).where("occurred_at > ?", request.since).to_a
+        if requested_against
+          rejections.select! do |row|
+            rejected = LockControl.safe_version(row.metadata.is_a?(Hash) ? row.metadata["schedule_version"] : nil)
+            rejected && rejected > requested_against.to_i
+          end
+        end
 
         answered = revisions.any? { |revision| publication_answers?(period, request, revision.payload["cutoff_at"], revision.payload["cutoff_source"]) } ||
           rejections.any? { |row| publication_answers?(period, request, row.metadata["cutoff_at"], row.metadata["cutoff_source"]) }
@@ -176,7 +191,7 @@ module Payroll
       # the same cutoff for a change, a cutoff at the moment of a lock-now, the policy cutoff for a
       # reset. Anything that cannot be matched is treated as unrelated.
       def publication_answers?(period, request, cutoff_at, cutoff_source)
-        metadata = request.metadata || {}
+        metadata = request.row.metadata || {}
         published = Time.iso8601(cutoff_at.to_s)
         # A change and a lock-now both publish an override; a reset publishes the policy cutoff. A publication
         # (or rejection) with the other source, or none, is unrelated even at the same instant.
@@ -184,7 +199,7 @@ module Payroll
         when "change" then cutoff_source.to_s == "override" && published.to_i == Time.iso8601(metadata["requested_cutoff_at"].to_s).to_i
         when "lock_now"
           cutoff_source.to_s == "override" &&
-            published.between?(request.occurred_at - 1.minute, request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE)
+            published.between?(request.since - 1.minute, request.since + PayrollCalendarPeriod::LOCK_NOW_GRACE)
         when "reset" then cutoff_source.to_s == "policy" && published.to_i == period.default_cutoff_at.to_i
         else false
         end
@@ -193,9 +208,9 @@ module Payroll
       end
 
       def deferred_request_expired?(period, request, now:)
-        metadata = request.metadata || {}
+        metadata = request.row.metadata || {}
         deadline = case metadata["requested_action"]
-        when "lock_now" then request.occurred_at + PayrollCalendarPeriod::LOCK_NOW_GRACE
+        when "lock_now" then request.since + PayrollCalendarPeriod::LOCK_NOW_GRACE
         when "change" then Time.iso8601(metadata["requested_cutoff_at"].to_s)
         else period.default_cutoff_at
         end

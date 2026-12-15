@@ -88,9 +88,17 @@ module Payroll
       return { event_id: event_id, status: "quarantined" } if StagingQuarantine.suppressed?("payroll_outbox_events", event_id)
       event = claim_event!
       return event if event.is_a?(Hash)
-      return claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
 
-      response = client.call(endpoint_uri, event.payload, request_headers(event))
+      response = with_send_lock(event) do
+        # Re-checked under the send lock: the claim may have gone stale, or activation may have committed
+        # while this worker waited. Past this point activation cannot commit until the call below ends.
+        next claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
+        next fenced_result(event) if PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: nil)
+
+        client.call(endpoint_uri, event.payload, request_headers(event))
+      end
+      return response if response.is_a?(Hash)
+
       status = Integer(response.code)
       unless status.between?(200, 299)
         raise DeliveryError.new("Cornerstone returned HTTP #{status}", response_status: status)
@@ -127,6 +135,29 @@ module Payroll
         @claimed_at = event.last_delivery_attempt_at
         event
       end
+    end
+
+    # Holds the shared send lock on one leased database connection from the final fence check until the
+    # send has ended (success, error or timeout), and releases it on that same connection. A period that
+    # ended before today (Guam) can never be on or after a boundary that activation accepts, so those
+    # sends skip it.
+    def with_send_lock(event)
+      period = event.payroll_calendar_period
+      return yield unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+
+      ActiveRecord::Base.connection_pool.with_connection do |connection|
+        connection.execute("SELECT pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+        begin
+          yield
+        ensure
+          connection.execute("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+        end
+      end
+    end
+
+    def fenced_result(event)
+      @attempt_claimed = false
+      { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
     end
 
     # `now` advanced by the time this worker has existed: a worker that waited (queue, event lock)

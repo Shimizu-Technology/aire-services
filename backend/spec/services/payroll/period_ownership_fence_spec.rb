@@ -909,9 +909,23 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         end.to raise_error(Payroll::PeriodOwnershipFence::Error) { |e| expect(e.code).to eq("invalid_fence_request") }, bad.inspect
       end
       expect(PayrollPeriodOwnershipFenceEvent.count).to eq(0)
+    end
 
-      expect(transitions.activate(request_id: SecureRandom.uuid, reason: "Omitted", external_fence_request: fence_request)
-        .fence.state).to eq("fenced")
+    it "treats an omitted account_for_in_flight as false: unaccounted work refuses, and an explicit true then succeeds" do
+      ReportExport.create!(export_type: "payroll_time_summary", readiness_status: "complete", state: "active",
+        start_date: effective_on, end_date: effective_on + 15.days, checksum: Digest::SHA256.hexdigest("summary"),
+        generated_at: now, last_downloaded_at: now)
+
+      expect do
+        transitions.activate(request_id: SecureRandom.uuid, reason: "Omitted", external_fence_request: fence_request)
+      end.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+        expect([ error.code, error.status ]).to eq([ "external_in_flight_unaccounted", :conflict ])
+        expect(error.details[:unaccounted_categories]).to eq([ "in_flight_imports" ])
+      end
+
+      result = transitions.activate(request_id: SecureRandom.uuid, reason: "Explicit", external_fence_request: fence_request,
+                                    account_for_in_flight: true)
+      expect(result.verification["in_flight"]["in_flight_imports"]).to eq("observed" => 1, "accounted" => 1)
     end
 
     it "keeps the submitted JSON type in the replay fingerprint, so false, nil and {} are different requests" do
@@ -1023,11 +1037,13 @@ RSpec.describe Payroll::PeriodOwnershipFence do
 
       requested = (now + 3.days).iso8601
       PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 2, publication_id: SecureRandom.uuid,
-        request_checksum: Digest::SHA256.hexdigest("v2"), published_at: now, payload: { "cutoff_at" => (now + 4.days).iso8601, "cutoff_source" => "override" })
+        request_checksum: Digest::SHA256.hexdigest("v2"), published_at: now, created_at: now,
+        payload: { "cutoff_at" => (now + 4.days).iso8601, "cutoff_source" => "override" })
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1) # unrelated publication
 
       PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: 3, publication_id: SecureRandom.uuid,
-        request_checksum: Digest::SHA256.hexdigest("v3"), published_at: now, payload: { "cutoff_at" => requested, "cutoff_source" => "override" })
+        request_checksum: Digest::SHA256.hexdigest("v3"), published_at: now, created_at: now,
+        payload: { "cutoff_at" => requested, "cutoff_source" => "override" })
       expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
     end
 
@@ -1056,14 +1072,15 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         request_id
       end
 
-      def outcome(period, outcome:, occurred_at:, request_id: nil)
+      def outcome(period, outcome:, occurred_at:, request_id: nil, **metadata)
         AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
-          outcome: outcome, occurred_at: occurred_at, metadata: { requested_action: "change", request_id: request_id }.compact)
+          outcome: outcome, occurred_at: occurred_at,
+          metadata: { requested_action: "change", request_id: request_id }.merge(metadata).compact)
       end
 
-      def publish(period, version:, cutoff_at:, cutoff_source: "override")
+      def publish(period, version:, cutoff_at:, cutoff_source: "override", created_at: now)
         PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: version, publication_id: SecureRandom.uuid,
-          request_checksum: Digest::SHA256.hexdigest("v#{version}-#{cutoff_at}"), published_at: now,
+          request_checksum: Digest::SHA256.hexdigest("v#{version}-#{cutoff_at}"), published_at: now, created_at: created_at,
           payload: { "cutoff_at" => cutoff_at, "cutoff_source" => cutoff_source }.compact)
       end
 
@@ -1170,6 +1187,72 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
       end
 
+      it "never casts an unvalidated rejected schedule_version to a SQL integer" do
+        period = period_after_boundary
+        attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        [ "999999999999999999", "99999999999999999999999", "abc", "" ].each do |bad|
+          AuditLog.record!(action: Payroll::LockControl::REJECTED, actor: nil, actor_kind: "integration", auditable: period,
+            event_category: "payroll", outcome: "failed", occurred_at: now - 5.minutes,
+            metadata: { schedule_version: bad, error: "bad version", cutoff_at: (now + 4.days).iso8601, cutoff_source: "override" })
+        end
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+
+        # A version out of integer range must not break the pending-change lookup either.
+        AuditLog.record!(action: Payroll::LockControl::REQUESTED, actor: admin, auditable: period, event_category: "payroll",
+          outcome: "succeeded", occurred_at: now - 20.minutes,
+          metadata: { requested_action: "change", cornerstone_schedule_version: period.schedule_version + 1,
+                      cornerstone_cutoff_at: (now + 6.days).iso8601 })
+        expect { Payroll::LockControl.new(period: period, now: now).state }.not_to raise_error
+        expect(Payroll::LockControl.new(period: period, now: now).state.dig(:pending_change, :state)).to eq("rejected")
+      end
+
+      it "measures a publication against when the request was made, not when a deferred outcome was recorded" do
+        period = period_after_boundary
+        request_id = attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        # The call timed out 30 seconds later; Cornerstone's publication landed while it was still open.
+        publish(period, version: 2, cutoff_at: requested_at, created_at: now - 9.minutes - 45.seconds)
+        outcome(period, outcome: "deferred", occurred_at: now - 9.minutes - 30.seconds, request_id: request_id,
+                        requested_cutoff_at: requested_at, schedule_version: 1)
+
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "answers a deferred request by its own request_id and the attempt's time, whichever side of the timeout the publication lands" do
+        period = period_after_boundary
+        outcomes = lambda do |request_id, recorded_at|
+          outcome(period, outcome: "deferred", occurred_at: recorded_at, request_id: request_id,
+                          requested_cutoff_at: requested_at, schedule_version: 1)
+        end
+
+        # Landed while the call was open (before the timeout was recorded).
+        first = attempt(period, occurred_at: now - 20.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        outcomes.call(first, now - 19.minutes - 30.seconds)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+        publish(period, version: 2, cutoff_at: requested_at, created_at: now - 19.minutes - 45.seconds)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+
+        # Landed after the timeout was recorded, for a second request on the same period.
+        second = attempt(period, occurred_at: now - 10.minutes, requested_cutoff_at: (now + 5.days).iso8601, schedule_version: 2)
+        outcome(period, outcome: "deferred", occurred_at: now - 9.minutes - 30.seconds, request_id: second,
+                        requested_cutoff_at: (now + 5.days).iso8601, schedule_version: 2)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1)
+        publish(period, version: 3, cutoff_at: (now + 5.days).iso8601, created_at: now - 9.minutes)
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(0)
+      end
+
+      it "does not let another request's deferred outcome borrow a different attempt's time" do
+        period = period_after_boundary
+        older = attempt(period, occurred_at: now - 30.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        newer = attempt(period, occurred_at: now - 5.minutes, requested_cutoff_at: requested_at, schedule_version: 1)
+        outcome(period, outcome: "deferred", occurred_at: now - 4.minutes, request_id: newer,
+                        requested_cutoff_at: requested_at, schedule_version: 1)
+        # Published 20 minutes ago: after the older attempt, before the newer one was even made.
+        publish(period, version: 2, cutoff_at: requested_at, created_at: now - 20.minutes)
+        outcome(period, outcome: "failed", occurred_at: now - 29.minutes, request_id: older)
+
+        expect(inventory.undelivered_calendar_publications_count(effective_on, now: now)).to eq(1) # the newer request is unanswered
+      end
+
       it "stops counting an attempt whose requested time has passed" do
         period = period_after_boundary
         attempt(period, occurred_at: now - 3.hours, requested_cutoff_at: (now - 1.hour).iso8601)
@@ -1189,7 +1272,8 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       # `waited` passes between building the worker and claiming (queue, event lock);
       # `stall` passes between the persisted claim and the send.
       def dispatch(waited: 0, stall: 0)
-        ticks = [ 1000.0, 1000.0 + waited, 1000.0 + waited + stall ].each
+        # construction, claim, the send-lock scope check, then the deadline check
+        ticks = [ 1000.0, 1000.0 + waited, 1000.0 + waited, 1000.0 + waited + stall ].each
         dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now, env: env, client: client,
                                                    monotonic_clock: -> { ticks.next })
         dispatcher.call
@@ -1219,7 +1303,7 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         # A worker this late AND stalled after claiming still cannot send past the window.
         stalled_event = PayrollOutboxEvent.create!(payroll_calendar_period: event.payroll_calendar_period, event_type: "payroll_batch.finalized",
           occurred_at: now, payload: { event_type: "payroll_batch.finalized" })
-        ticks = [ 1000.0, 1300.0, 1300.0 + Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND.to_f + 1 ].each
+        ticks = [ 1000.0, 1300.0, 1300.0, 1300.0 + Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND.to_f + 1 ].each
         result = Payroll::OutboxDispatcher.new(event_id: stalled_event.id, now: now, env: env, client: client,
                                                monotonic_clock: -> { ticks.next }).call
         expect(result).to include(status: "claim_expired")
@@ -1325,10 +1409,16 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         conn.execute("DELETE FROM payroll_period_ownership_fences")
         conn.execute(PayrollPeriodOwnershipFenceGuards.schema_sql)
         conn.execute("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_append_only")
-        AuditLog.where(auditable_type: [ "PayrollPeriodOwnershipFenceEvent", "PayrollCalendarPeriod" ]).delete_all
+        AuditLog.where(auditable_type: [ "PayrollPeriodOwnershipFenceEvent", "PayrollCalendarPeriod", "PayrollOutboxEvent" ]).delete_all
         conn.execute("ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_append_only")
+        conn.execute("ALTER TABLE payroll_outbox_events DISABLE TRIGGER payroll_outbox_events_payload_immutable")
+        PayrollOutboxEvent.where(payroll_calendar_period_id: PayrollCalendarPeriod.where(external_pay_period_id: %w[cutoff-lifecycle-jan ended-dec]).select(:id)).delete_all
+        conn.execute("ALTER TABLE payroll_outbox_events ENABLE TRIGGER payroll_outbox_events_payload_immutable")
         conn.execute("ALTER TABLE payroll_calendar_periods DISABLE TRIGGER payroll_calendar_periods_cutoff_guard")
-        PayrollCalendarPeriod.where(id: period.id).delete_all
+        conn.execute("ALTER TABLE payroll_calendar_period_revisions DISABLE TRIGGER payroll_calendar_period_revisions_append_only")
+        PayrollCalendarPeriodRevision.where(payroll_calendar_period_id: period.id).delete_all
+        conn.execute("ALTER TABLE payroll_calendar_period_revisions ENABLE TRIGGER payroll_calendar_period_revisions_append_only")
+        PayrollCalendarPeriod.where(external_pay_period_id: %w[cutoff-lifecycle-jan ended-dec]).delete_all
         conn.execute("ALTER TABLE payroll_calendar_periods ENABLE TRIGGER payroll_calendar_periods_cutoff_guard")
         User.where(id: admin.id).delete_all
       end
@@ -1385,6 +1475,162 @@ RSpec.describe Payroll::PeriodOwnershipFence do
       result = activate_jan!(account: true)
       expect(result.verification["in_flight"]["undelivered_calendar_publications"]).to eq("observed" => 0, "accounted" => 0)
       expect(result.fence.state).to eq("fenced")
+    end
+
+    describe "a request that fails" do
+      def fail_with(error)
+        client = instance_double(Payroll::CutoffChangeClient)
+        allow(Payroll::CutoffChangeClient).to receive(:new).and_return(client)
+        allow(client).to receive(:request_change).and_raise(error)
+        expect { request_change! }.to raise_error(error.class)
+      end
+
+      def undelivered
+        Payroll::PeriodOwnershipFence::Inventory.undelivered_calendar_publications_count(jan_effective_on, now: now)
+      end
+
+      it "stays counted after an uncertain transport failure, and a matching publication then clears it" do
+        fail_with(Payroll::CutoffChangeClient::Unavailable.new("Cornerstone lock-time request failed (Errno::ECONNRESET)"))
+
+        expect(AuditLog.where(action: Payroll::LockControl::REQUESTED, auditable: period).sole.metadata).to include("delivery_uncertain" => true)
+        expect(undelivered).to eq(1)
+
+        PayrollCalendarPeriodRevision.create!(payroll_calendar_period: period, schedule_version: period.schedule_version + 1,
+          publication_id: SecureRandom.uuid, request_checksum: Digest::SHA256.hexdigest("answer"), published_at: Time.current,
+          payload: { "cutoff_at" => requested_cutoff.iso8601, "cutoff_source" => "override" })
+        expect(undelivered).to eq(0)
+      end
+
+      it "is cleared at once by Cornerstone's own refusal" do
+        fail_with(Payroll::CutoffChangeClient::Rejected.new("The new time is too close to payday", status: 422))
+
+        expect(AuditLog.where(action: Payroll::LockControl::REQUESTED, auditable: period).sole.metadata).not_to have_key("delivery_uncertain")
+        expect(undelivered).to eq(0)
+      end
+
+      it "is cleared at once by a failure before anything was sent" do
+        fail_with(Payroll::CutoffChangeClient::NotSent.new("CORNERSTONE_PAYROLL_EVENTS_URL is not configured"))
+
+        expect(AuditLog.where(action: Payroll::LockControl::REQUESTED, auditable: period).sole.metadata).not_to have_key("delivery_uncertain")
+        expect(undelivered).to eq(0)
+      end
+
+      it "stays counted after a 5xx or dropped connection, which may have been applied" do
+        fail_with(Payroll::CutoffChangeClient::Unavailable.new("Cornerstone returned HTTP 502"))
+
+        expect(undelivered).to eq(1)
+      end
+    end
+
+    describe "an outbox send in progress" do
+      let(:env) { { "CORNERSTONE_PAYROLL_EVENTS_URL" => "https://payroll.example.test/events", "PAYROLL_SHARED_SECRET" => shared_secret } }
+      let(:sent) { Queue.new }
+      let(:event) do
+        PayrollOutboxEvent.create!(payroll_calendar_period: period, event_type: "payroll_batch.finalized", occurred_at: now,
+          payload: { event_type: "payroll_batch.finalized" })
+      end
+
+      def run_worker(dispatcher, results)
+        Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection { results << dispatcher.call }
+        rescue StandardError => e
+          results << e
+        end
+      end
+
+      def stop(*threads)
+        threads.compact.each { |thread| thread.join(10) || thread.kill }
+        threads.compact.each { |thread| thread.join(2) }
+      end
+
+      it "makes activation refuse with 409 post_boundary_delivery_in_flight for as long as the HTTP call is open, even past the claim window" do
+        in_call = Queue.new
+        finish = Queue.new
+        results = Queue.new
+        client = lambda do |*_args|
+          in_call << :sending
+          finish.pop(timeout: 10)
+          sent << :request
+          Struct.new(:code).new("200")
+        end
+        # The claim is ten minutes old: the claim-window guard no longer covers it, only the send lock does.
+        worker = run_worker(Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client), results)
+
+        begin
+          expect(in_call.pop(timeout: 10)).to eq(:sending)
+          expect(Payroll::PeriodOwnershipFence::Inventory.outbox_sends_possibly_outstanding_count(jan_effective_on, now: now)).to eq(0)
+
+          expect { activate_jan!(account: true) }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+            expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
+            expect(error.details).to eq(reason: "send_in_progress")
+          end
+          expect(PayrollPeriodOwnershipFence.count).to eq(0)
+
+          finish << :done
+          expect(results.pop(timeout: 10)).to include(status: "delivered")
+        ensure
+          finish << :done
+          stop(worker)
+        end
+
+        expect(activate_jan!(account: true).fence.state).to eq("fenced") # the lock is released with the call
+      end
+
+      it "stops a worker that was paused after its claim from sending once activation has committed" do
+        claimed = Queue.new
+        resume = Queue.new
+        results = Queue.new
+        client = ->(*_args) { sent << :request; Struct.new(:code).new("200") }
+        dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client)
+        allow(dispatcher).to receive(:claim_event!).and_wrap_original do |claim|
+          claim.call.tap do
+            claimed << :claimed
+            resume.pop(timeout: 10)
+          end
+        end
+        worker = run_worker(dispatcher, results)
+
+        begin
+          expect(claimed.pop(timeout: 10)).to eq(:claimed)
+          # Claimed ten minutes ago and not sending yet: nothing holds the send lock, so activation commits.
+          expect(activate_jan!(account: true).fence.state).to eq("fenced")
+
+          resume << :go
+          expect(results.pop(timeout: 10)).to include(status: "fenced", code: "period_owned_by_native_timekeeping")
+        ensure
+          resume << :go
+          stop(worker)
+        end
+
+        expect(sent.size).to eq(0)
+        expect(event.reload).to have_attributes(delivery_status: "pending", delivered_at: nil)
+      end
+
+      it "does not hold the send lock for sends that can never be post-boundary" do
+        ended = create(:payroll_calendar_period, external_pay_period_id: "ended-dec", start_date: "2026-11-01", end_date: "2026-11-15",
+          pay_date: "2026-11-30", cutoff_at: guam.local(2026, 11, 23, 17), lock_mode: "scheduled", cutoff_enforcement_starts_on: "2026-10-16")
+        past_event = PayrollOutboxEvent.create!(payroll_calendar_period: ended, event_type: "payroll_batch.finalized", occurred_at: now,
+          payload: { event_type: "payroll_batch.finalized" })
+        in_call = Queue.new
+        finish = Queue.new
+        results = Queue.new
+        client = lambda do |*_args|
+          in_call << :sending
+          finish.pop(timeout: 10)
+          Struct.new(:code).new("200")
+        end
+        worker = run_worker(Payroll::OutboxDispatcher.new(event_id: past_event.id, now: now, env: env, client: client), results)
+
+        begin
+          expect(in_call.pop(timeout: 10)).to eq(:sending)
+          expect(activate_jan!(account: true).fence.state).to eq("fenced")
+          finish << :done
+          expect(results.pop(timeout: 10)).to include(status: "delivered")
+        ensure
+          finish << :done
+          stop(worker)
+        end
+      end
     end
 
     it "keeps an outcome from committing part-way through an activation's inventory reads" do

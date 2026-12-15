@@ -155,7 +155,9 @@ RSpec.describe CreatePayrollPeriodOwnershipFences do
       end
 
       [ [ "refused", "" ], [ "refused", "   " ], [ "refused", "\t" ], [ "refused", "\n" ], [ "refused", " \t\r\n " ],
-        [ "refused", nil ], [ "applied", "invalid_effective_date" ] ].each do |outcome, code|
+        [ "refused", "\uFEFF" ], [ "refused", "\u00A0" ], [ "refused", "\u2003\u200B" ], [ "refused", "invalid_code\uFEFF" ],
+        [ "refused", "Invalid_Code" ], [ "refused", "invalid-code" ], [ "refused", "invalid code" ], [ "refused", "9_invalid" ],
+        [ "refused", "invalid\n" ], [ "refused", nil ], [ "applied", "invalid_effective_date" ] ].each do |outcome, code|
         expect { insert.call(outcome, code) }
           .to raise_error(ActiveRecord::StatementInvalid, /payroll_pofe_refusal_check/), "#{outcome} / #{code.inspect}"
       end

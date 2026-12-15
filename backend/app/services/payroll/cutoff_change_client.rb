@@ -27,6 +27,11 @@ module Payroll
     end
     # Connection failures, configuration gaps and unexpected responses.
     class Unavailable < Error; end
+    # An Unavailable that is certain to have changed nothing at Cornerstone: the request never left AIRE
+    # (configuration, destination or credentials), the connection never opened, or Cornerstone refused
+    # the credentials. Fence activation treats it as resolved; any other Unavailable (a dropped
+    # connection or a 5xx after sending) might still have been applied.
+    class NotSent < Unavailable; end
     # Payroll may have committed the change before the response timed out.
     class Unconfirmed < Error; end
 
@@ -65,7 +70,7 @@ module Payroll
 
     def path_for(external_pay_period_id)
       id = external_pay_period_id.to_s
-      raise Unavailable, "This payroll period cannot be changed from AIRE" unless id.match?(/\A[0-9a-f-]{36}\z/i)
+      raise NotSent, "This payroll period cannot be changed from AIRE" unless id.match?(/\A[0-9a-f-]{36}\z/i)
 
       "#{BASE_PATH}/#{id}/cutoff_change"
     end
@@ -75,11 +80,12 @@ module Payroll
       uri.path = path
       response = http.call(uri, request_headers(request_id), body.to_json)
       status = Integer(response.code)
-      raise Unavailable, "Cornerstone returned HTTP #{status}" if status >= 500 || [ 401, 403 ].include?(status)
+      raise NotSent, "Cornerstone returned HTTP #{status}" if [ 401, 403 ].include?(status)
+      raise Unavailable, "Cornerstone returned HTTP #{status}" if status >= 500
 
       Response.new(status: status, body: response.body)
     rescue Net::OpenTimeout
-      raise Unavailable, "Cornerstone connection timed out"
+      raise NotSent, "Cornerstone connection timed out"
     rescue Net::ReadTimeout, Net::WriteTimeout
       raise Unconfirmed, "Cornerstone lock-time request timed out; its outcome is unknown"
     rescue Unavailable
@@ -98,22 +104,22 @@ module Payroll
     def origin
       @origin ||= begin
         value = env["CORNERSTONE_PAYROLL_EVENTS_URL"].to_s.strip
-        raise Unavailable, "CORNERSTONE_PAYROLL_EVENTS_URL is not configured" if value.blank?
+        raise NotSent, "CORNERSTONE_PAYROLL_EVENTS_URL is not configured" if value.blank?
 
         StagingOutboundPolicy.integration!(value, env: env)
         uri = URI.parse(value)
         allowed = uri.is_a?(URI::HTTPS) || (!Rails.env.production? && uri.is_a?(URI::HTTP))
-        raise Unavailable, "CORNERSTONE_PAYROLL_EVENTS_URL must use HTTPS" unless allowed && uri.host.present?
+        raise NotSent, "CORNERSTONE_PAYROLL_EVENTS_URL must use HTTPS" unless allowed && uri.host.present?
 
         uri.class.build(host: uri.host, port: uri.port)
       rescue URI::InvalidURIError, StagingOutboundPolicy::Blocked
-        raise Unavailable, "Cornerstone lock-time destination is not available"
+        raise NotSent, "Cornerstone lock-time destination is not available"
       end
     end
 
     def request_headers(request_id)
       secret = env["PAYROLL_SHARED_SECRET"].to_s
-      raise Unavailable, "PAYROLL_SHARED_SECRET is not configured" if secret.blank?
+      raise NotSent, "PAYROLL_SHARED_SECRET is not configured" if secret.blank?
 
       {
         "Accept" => "application/json",

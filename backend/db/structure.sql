@@ -1770,7 +1770,7 @@ CREATE TABLE public.payroll_period_ownership_fence_events (
     CONSTRAINT payroll_pofe_generation_check CHECK ((activation_generation >= 0)),
     CONSTRAINT payroll_pofe_outcome_check CHECK (((outcome)::text = ANY ((ARRAY['applied'::character varying, 'refused'::character varying])::text[]))),
     CONSTRAINT payroll_pofe_reason_check CHECK (((char_length(btrim(reason)) >= 1) AND (char_length(btrim(reason)) <= 500))),
-    CONSTRAINT payroll_pofe_refusal_check CHECK (((((outcome)::text = 'refused'::text) AND (refusal_code IS NOT NULL) AND ((refusal_code)::text ~ '\S'::text)) OR (((outcome)::text = 'applied'::text) AND (refusal_code IS NULL)))),
+    CONSTRAINT payroll_pofe_refusal_check CHECK (((((outcome)::text = 'refused'::text) AND (refusal_code IS NOT NULL) AND ((refusal_code)::text ~ '^[a-z][a-z0-9_]*$'::text)) OR (((outcome)::text = 'applied'::text) AND (refusal_code IS NULL)))),
     CONSTRAINT payroll_pofe_request_check CHECK (((request_id)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
     CONSTRAINT payroll_pofe_to_state_check CHECK (((to_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
     CONSTRAINT payroll_pofe_type_check CHECK (((event_type)::text = ANY ((ARRAY['activation_applied'::character varying, 'activation_refused'::character varying, 'release_applied'::character varying, 'release_refused'::character varying, 'stale_generation_rejected'::character varying])::text[])))

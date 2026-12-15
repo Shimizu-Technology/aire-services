@@ -14,6 +14,7 @@ class PayrollPeriodOwnershipFenceEvent < ApplicationRecord
   STATES = %w[unconfigured legacy_open fenced].freeze
   UUID_FORMAT = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
   CHECKSUM_FORMAT = /\A[0-9a-f]{64}\z/
+  REFUSAL_CODE_FORMAT = /\A[a-z][a-z0-9_]*\z/
 
   belongs_to :fence, class_name: "PayrollPeriodOwnershipFence", optional: true, inverse_of: :events
   belongs_to :actor_user, class_name: "User"
@@ -29,6 +30,7 @@ class PayrollPeriodOwnershipFenceEvent < ApplicationRecord
   validates :reason, presence: true
   validate :reason_length_within_bounds
   validate :refusal_code_matches_outcome
+  validates :refusal_code, format: { with: REFUSAL_CODE_FORMAT }, allow_nil: true
 
   scope :recent, -> { order(created_at: :desc, id: :desc) }
 

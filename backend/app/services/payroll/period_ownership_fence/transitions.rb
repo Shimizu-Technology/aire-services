@@ -315,6 +315,27 @@ module Payroll
           )
         end
 
+        # Completion guard: a worker that passed its final check holds the send lock until its HTTP call
+        # ends, however long that takes. Holding it here also stops a new send from starting before this
+        # transaction commits; that worker then re-reads the fence and refuses.
+        unless PeriodOwnershipFence.try_exclusive_send_lock!
+          error = Error.new(
+            "post_boundary_delivery_in_flight",
+            "AIRE is sending a finalized-batch event to Cornerstone Payroll right now. Retry once the delivery finishes.",
+            status: :conflict,
+            details: { reason: "send_in_progress" }
+          )
+          return record_refusal(
+            fence: fence, step: "activate", event_type: "activation_refused", error: error,
+            request_id: request_id, reason: reason,
+            activation_generation: parsed[:activation_generation],
+            native_effective_on: parsed[:native_effective_on],
+            source_connection_uuid: parsed[:source_connection_uuid],
+            fence_nonce: parsed[:fence_nonce],
+            in_flight_inventory: in_flight_accounting
+          )
+        end
+
         # Durably invalidate active post-boundary summary exports when accounting for them.
         if account_for_in_flight && observed["in_flight_imports"].positive?
           invalidate_post_boundary_exports!(parsed[:native_effective_on], reason)

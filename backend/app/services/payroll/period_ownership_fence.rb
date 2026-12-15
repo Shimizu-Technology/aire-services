@@ -23,6 +23,10 @@ module Payroll
     NATIVE_OWNED_CODE = "period_owned_by_native_timekeeping"
     OWNERSHIPS = %i[unconfigured legacy native boundary_overlap].freeze
     ADVISORY_LOCK_KEY = 638_318_289
+    # Held (shared, per database session) by an outbox worker from its final fence check until its HTTP
+    # send has finished. Activation takes it exclusively without waiting, so it can neither run while a
+    # send is in progress nor let a new one start before it commits.
+    SEND_LOCK_KEY = 638_318_290
     MAX_GENERATION = 2_147_483_647
     LOCK_MODES = {
       "FOR SHARE" => "FOR SHARE",
@@ -93,6 +97,13 @@ module Payroll
     def acquire_shared_lock!
       require_open_transaction!("shared lock")
       ActiveRecord::Base.connection.execute("SELECT pg_advisory_xact_lock_shared(#{ADVISORY_LOCK_KEY})")
+    end
+
+    # False when any outbox worker is between its final fence check and the end of its send.
+    # When true the lock is held to the end of the surrounding transaction.
+    def try_exclusive_send_lock!
+      require_open_transaction!("send lock")
+      ActiveRecord::Base.connection.select_value("SELECT pg_try_advisory_xact_lock(#{SEND_LOCK_KEY})") == true
     end
 
     def acquire_exclusive_lock!

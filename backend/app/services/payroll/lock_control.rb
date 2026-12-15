@@ -19,6 +19,14 @@ module Payroll
 
     class Error < StandardError; end
 
+    # A schedule version read from audit metadata, parsed in Ruby so an out-of-range or malformed
+    # value can never reach a SQL integer cast. nil when it is not a plain integer.
+    def self.safe_version(value)
+      Integer(value.to_s, 10)
+    rescue ArgumentError, TypeError
+      nil
+    end
+
     def self.period
       PayrollCalendarPeriod.scheduled_locks.where(status: %w[scheduled failed]).order(:cutoff_at, :id).first
     end
@@ -131,7 +139,11 @@ module Payroll
     rescue CutoffChangeClient::Unconfirmed
       raise
     rescue CutoffChangeClient::Error => e
-      audit!(user, action, target, reason, "failed", attempt_id: attempt_id, error: e.message)
+      # Cornerstone's own refusal, or a failure before anything was sent, proves nothing was applied.
+      # Any other failure (a dropped connection, a 5xx, an unexpected response) may have happened
+      # after Cornerstone committed.
+      audit!(user, action, target, reason, "failed", attempt_id: attempt_id, error: e.message,
+             uncertain: !(e.is_a?(CutoffChangeClient::Rejected) || e.is_a?(CutoffChangeClient::NotSent)))
       raise
     end
 
@@ -216,9 +228,10 @@ module Payroll
       version = request&.metadata&.fetch("cornerstone_schedule_version", nil).to_i
       return unless version > period.schedule_version
 
-      rejection = AuditLog.where(action: REJECTED, auditable: period)
-        .where("(metadata->>'schedule_version')::integer >= ?", version)
-        .order(occurred_at: :desc, id: :desc).first
+      rejection = AuditLog.where(action: REJECTED, auditable: period).order(occurred_at: :desc, id: :desc).detect do |row|
+        rejected = self.class.safe_version(row.metadata.is_a?(Hash) ? row.metadata["schedule_version"] : nil)
+        rejected && rejected >= version
+      end
       {
         state: rejection ? "rejected" : (expired?(request.metadata) ? "expired" : "pending"),
         action: request.metadata["requested_action"],
@@ -301,7 +314,7 @@ module Payroll
     # (exclusive lock) can never see an attempt, then have its outcome commit part-way through the
     # inventory. Not a fence check: an outcome must be recorded even if the fence went up meanwhile.
     # `request_id` is the attempt's own id; it is the only thing that lets this outcome clear that attempt.
-    def audit!(user, action, target, reason, outcome, attempt_id: nil, change: nil, error: nil)
+    def audit!(user, action, target, reason, outcome, attempt_id: nil, change: nil, error: nil, uncertain: false)
       ActiveRecord::Base.transaction do
         PeriodOwnershipFence.acquire_shared_lock!
         AuditLog.record!(
@@ -322,6 +335,7 @@ module Payroll
             cornerstone_override_id: change&.fetch("override_id", nil),
             cornerstone_cutoff_at: change&.fetch("cutoff_at", nil),
             cornerstone_schedule_version: change&.dig("publication", "schedule_version"),
+            delivery_uncertain: uncertain ? true : nil,
             error: error
           }.compact
         )
