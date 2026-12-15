@@ -96,22 +96,33 @@ module Payroll
           .where("end_date >= ?", effective_on)
       end
 
-      # Outbound finalized-batch events on post-boundary periods that a worker may
-      # still be sending. A claim commits before its HTTP call and nothing records
-      # the claim as resolved until the send finishes, so activation cannot tell a
-      # claim that is about to send from one that already did. A delivery attempt
-      # inside the claim window is therefore treated as possibly outstanding.
-      #
-      # Operational assumption: a claimed send starts and finishes inside
-      # OutboxDispatcher::CLAIM_TIMEOUT. The dispatcher enforces it by refusing to start
-      # the HTTP call once the claim is older than OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND,
-      # so even a worker that stalled after claiming cannot send after the window closes.
+      # Outbound finalized-batch events on post-boundary periods that a worker may still be sending.
+      # Two independent signals, so neither a stale clock nor a lost database session can hide a send:
+      #   * a delivery attempt inside the claim window (a worker has claimed but may not hold the send
+      #     lock yet); and
+      #   * a durable SEND_STARTED record with no matching SEND_RESOLVED, however old. The record is
+      #     committed under the send lock just before the HTTP call, so it survives the worker's database
+      #     session (and its advisory lock) dying, and an HTTP timeout after sending leaves it unresolved
+      #     until a later attempt delivers the event. Only a delivered event, or a definitive refusal or
+      #     pre-send failure of that very attempt, ends it.
       def outbox_sends_possibly_outstanding_count(effective_on, now: Time.current)
         PayrollOutboxEvent
           .joins(:payroll_calendar_period)
           .where(delivery_status: %w[pending failed])
           .where("payroll_calendar_periods.end_date >= ?", effective_on)
-          .where("payroll_outbox_events.last_delivery_attempt_at > ?", now - OutboxDispatcher::CLAIM_TIMEOUT)
+          .where(<<~SQL.squish, cutoff: now - OutboxDispatcher::CLAIM_TIMEOUT, started: OutboxDispatcher::SEND_STARTED, resolved: OutboxDispatcher::SEND_RESOLVED)
+            payroll_outbox_events.last_delivery_attempt_at > :cutoff
+            OR EXISTS (
+              SELECT 1 FROM audit_logs started
+              WHERE started.auditable_type = 'PayrollOutboxEvent' AND started.auditable_id = payroll_outbox_events.id
+                AND started.action = :started
+                AND NOT EXISTS (
+                  SELECT 1 FROM audit_logs resolved
+                  WHERE resolved.auditable_type = 'PayrollOutboxEvent' AND resolved.auditable_id = started.auditable_id
+                    AND resolved.action = :resolved AND resolved.metadata->>'attempt' = started.metadata->>'attempt'
+                )
+            )
+          SQL
           .count
       end
 

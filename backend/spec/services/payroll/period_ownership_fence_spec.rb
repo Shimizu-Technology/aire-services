@@ -1323,6 +1323,101 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         Payroll::PeriodOwnershipFence::Inventory.outbox_sends_possibly_outstanding_count(effective_on, now: now)
       end
 
+      describe "the durable send ledger" do
+        def ledger_dispatch(client)
+          Payroll::OutboxDispatcher.new(event_id: event.id, now: now, env: env, client: client).call
+        end
+
+        def later_count
+          inventory_sends = Payroll::PeriodOwnershipFence::Inventory
+          inventory_sends.outbox_sends_possibly_outstanding_count(effective_on, now: now + 10.minutes)
+        end
+
+        def actions
+          AuditLog.where(auditable: event, action: [ Payroll::OutboxDispatcher::SEND_STARTED, Payroll::OutboxDispatcher::SEND_RESOLVED ])
+                  .order(:id).pluck(:action).map { |action| action.split(".").last }
+        end
+
+        it "records the start before the call and keeps an ambiguous failure unresolved long after the claim window" do
+          { Net::ReadTimeout => "read timeout", Errno::ECONNRESET => "reset", EOFError => "eof" }.each_key do |error|
+            PayrollOutboxEvent.where(id: event.id).update_all(delivery_status: "pending", next_delivery_attempt_at: nil)
+            result = ledger_dispatch(->(*_args) { raise error })
+            expect(result).to include(status: "failed")
+            expect(later_count).to eq(1), error.name
+          end
+          expect(actions.uniq).to eq([ "send_started" ])
+        end
+
+        it "records a 5xx as unresolved but resolves a 4xx refusal and failures before the request left" do
+          expect(ledger_dispatch(->(*_args) { Struct.new(:code).new("503") })).to include(status: "failed")
+          expect(later_count).to eq(1)
+
+          PayrollOutboxEvent.where(id: event.id).update_all(delivery_status: "pending", next_delivery_attempt_at: nil)
+          AuditLog.where(auditable: event).count # (started rows stay; a resolved row only matches its own attempt)
+          expect(ledger_dispatch(->(*_args) { Struct.new(:code).new("422") })).to include(status: "failed")
+          expect(later_count).to eq(1) # attempt 1 (the 503) is still unresolved: a later refusal does not clear it
+        end
+
+        it "resolves an attempt that failed definitively and has nothing earlier outstanding" do
+          [ Errno::ECONNREFUSED, SocketError, Net::OpenTimeout ].each do |error|
+            fresh = PayrollOutboxEvent.create!(payroll_calendar_period: event.payroll_calendar_period, event_type: "payroll_batch.finalized",
+              occurred_at: now, payload: { event_type: "payroll_batch.finalized" })
+            Payroll::OutboxDispatcher.new(event_id: fresh.id, now: now, env: env, client: ->(*_args) { raise error }).call
+            ledger = AuditLog.where(auditable: fresh).order(:id).pluck(:action).map { |action| action.split(".").last }
+            expect(ledger).to eq(%w[send_started send_resolved]), error.name
+          end
+          expect(later_count).to eq(0)
+        end
+
+        it "is cleared once a later attempt delivers the event" do
+          ledger_dispatch(->(*_args) { raise Net::ReadTimeout })
+          expect(later_count).to eq(1)
+
+          PayrollOutboxEvent.where(id: event.id).update_all(next_delivery_attempt_at: nil)
+          expect(ledger_dispatch(client)).to include(status: "delivered")
+          expect(later_count).to eq(0)
+        end
+      end
+
+      describe "send lock hygiene" do
+        let(:connection) { ActiveRecord::Base.connection }
+
+        before { allow(connection).to receive(:select_value).and_call_original }
+
+        # These examples stub the unlock, so drop any session lock the real connection still holds.
+        after { connection.raw_connection.exec("SELECT pg_advisory_unlock_all()") }
+
+        it "discards the connection when the unlock cannot be confirmed" do
+          allow(connection).to receive(:select_value).with(/pg_advisory_unlock_shared/).and_return(false)
+          expect(connection).to receive(:disconnect!)
+
+          expect(dispatch).to include(status: "delivered")
+        end
+
+        it "discards the connection when the unlock itself fails, keeping the send's own result" do
+          allow(connection).to receive(:select_value).with(/pg_advisory_unlock_shared/).and_raise(ActiveRecord::StatementInvalid, "gone")
+          expect(connection).to receive(:disconnect!)
+
+          expect(dispatch).to include(status: "delivered")
+        end
+
+        it "still releases and discards when taking the lock fails, and sends nothing" do
+          allow(connection).to receive(:execute).and_call_original
+          allow(connection).to receive(:execute).with(/pg_advisory_lock_shared/).and_raise(ActiveRecord::StatementInvalid, "cancelled")
+          allow(connection).to receive(:select_value).with(/pg_advisory_unlock_shared/).and_return(false)
+          expect(connection).to receive(:disconnect!)
+
+          expect(dispatch).to include(status: "failed")
+          expect(sent).to be_empty
+        end
+
+        it "leaves a connection that released its lock alone" do
+          expect(connection).not_to receive(:disconnect!)
+
+          expect(dispatch).to include(status: "delivered")
+        end
+      end
+
       it "leaves the send budget inside the claim window the inventory relies on" do
         expect(Payroll::OutboxDispatcher::MAX_CLAIM_AGE_BEFORE_SEND + Payroll::OutboxDispatcher::SEND_BUDGET)
           .to eq(Payroll::OutboxDispatcher::CLAIM_TIMEOUT)
@@ -1391,10 +1486,11 @@ RSpec.describe Payroll::PeriodOwnershipFence do
     # Class-level so each thread gets its own connection; data is committed and cleaned up below.
     self.use_transactional_tests = false
 
+    let(:lifecycle_external_id) { "6c6f636b-0000-4000-8000-0000000000a1" } # the real client only accepts a UUID
     let(:jan_effective_on) { Date.new(2027, 1, 1) }
     let(:requested_cutoff) { guam.local(2027, 1, 20, 17) }
     let!(:period) do
-      create(:payroll_calendar_period, external_pay_period_id: "cutoff-lifecycle-jan", start_date: "2027-01-01", end_date: "2027-01-15",
+      create(:payroll_calendar_period, external_pay_period_id: lifecycle_external_id, start_date: "2027-01-01", end_date: "2027-01-15",
         pay_date: "2027-01-29", cutoff_at: guam.local(2027, 1, 22, 17), lock_mode: "scheduled", cutoff_enforcement_starts_on: "2026-10-16")
     end
 
@@ -1412,13 +1508,13 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         AuditLog.where(auditable_type: [ "PayrollPeriodOwnershipFenceEvent", "PayrollCalendarPeriod", "PayrollOutboxEvent" ]).delete_all
         conn.execute("ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_append_only")
         conn.execute("ALTER TABLE payroll_outbox_events DISABLE TRIGGER payroll_outbox_events_payload_immutable")
-        PayrollOutboxEvent.where(payroll_calendar_period_id: PayrollCalendarPeriod.where(external_pay_period_id: %w[cutoff-lifecycle-jan ended-dec]).select(:id)).delete_all
+        PayrollOutboxEvent.where(payroll_calendar_period_id: PayrollCalendarPeriod.where(external_pay_period_id: [ lifecycle_external_id, "ended-dec" ]).select(:id)).delete_all
         conn.execute("ALTER TABLE payroll_outbox_events ENABLE TRIGGER payroll_outbox_events_payload_immutable")
         conn.execute("ALTER TABLE payroll_calendar_periods DISABLE TRIGGER payroll_calendar_periods_cutoff_guard")
         conn.execute("ALTER TABLE payroll_calendar_period_revisions DISABLE TRIGGER payroll_calendar_period_revisions_append_only")
         PayrollCalendarPeriodRevision.where(payroll_calendar_period_id: period.id).delete_all
         conn.execute("ALTER TABLE payroll_calendar_period_revisions ENABLE TRIGGER payroll_calendar_period_revisions_append_only")
-        PayrollCalendarPeriod.where(external_pay_period_id: %w[cutoff-lifecycle-jan ended-dec]).delete_all
+        PayrollCalendarPeriod.where(external_pay_period_id: [ lifecycle_external_id, "ended-dec" ]).delete_all
         conn.execute("ALTER TABLE payroll_calendar_periods ENABLE TRIGGER payroll_calendar_periods_cutoff_guard")
         User.where(id: admin.id).delete_all
       end
@@ -1515,6 +1611,23 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         expect(undelivered).to eq(0)
       end
 
+      # The real client, with only the HTTP transport injected, so its own classification is what runs.
+      {
+        Errno::ECONNREFUSED => 0, Errno::EHOSTUNREACH => 0, Errno::ENETUNREACH => 0, SocketError => 0,
+        Net::OpenTimeout => 0, Resolv::ResolvError => 0,
+        Errno::ECONNRESET => 1, EOFError => 1, Net::ReadTimeout => 1, Net::WriteTimeout => 1
+      }.each do |transport_error, counted|
+        it "counts #{counted} undelivered request(s) after the real client sees #{transport_error}" do
+          http = ->(*_args) { raise transport_error }
+          allow(Payroll::CutoffChangeClient).to receive(:new)
+            .and_return(Payroll::CutoffChangeClient.new(env: { "CORNERSTONE_PAYROLL_EVENTS_URL" => "https://payroll.example.test/events",
+                                                               "PAYROLL_SHARED_SECRET" => shared_secret }, http: http))
+
+          expect { request_change! }.to raise_error(Payroll::CutoffChangeClient::Error)
+          expect(undelivered).to eq(counted)
+        end
+      end
+
       it "stays counted after a 5xx or dropped connection, which may have been applied" do
         fail_with(Payroll::CutoffChangeClient::Unavailable.new("Cornerstone returned HTTP 502"))
 
@@ -1558,11 +1671,11 @@ RSpec.describe Payroll::PeriodOwnershipFence do
 
         begin
           expect(in_call.pop(timeout: 10)).to eq(:sending)
-          expect(Payroll::PeriodOwnershipFence::Inventory.outbox_sends_possibly_outstanding_count(jan_effective_on, now: now)).to eq(0)
+          # The lock itself, independent of the durable record and the claim window: it cannot be taken while the call is open.
+          ActiveRecord::Base.transaction { expect(described_class.try_exclusive_send_lock!).to be(false) }
 
           expect { activate_jan!(account: true) }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
             expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
-            expect(error.details).to eq(reason: "send_in_progress")
           end
           expect(PayrollPeriodOwnershipFence.count).to eq(0)
 
@@ -1574,6 +1687,51 @@ RSpec.describe Payroll::PeriodOwnershipFence do
         end
 
         expect(activate_jan!(account: true).fence.state).to eq("fenced") # the lock is released with the call
+      end
+
+      it "keeps refusing after the worker's database session is lost and the claim window has passed, until a retry delivers" do
+        in_call = Queue.new
+        finish = Queue.new
+        results = Queue.new
+        worker_pid = nil
+        client = lambda do |*_args|
+          worker_pid = ActiveRecord::Base.connection.select_value("SELECT pg_backend_pid()")
+          in_call << :sending
+          finish.pop(timeout: 10)
+          sent << :request
+          Struct.new(:code).new("200")
+        end
+        worker = run_worker(Payroll::OutboxDispatcher.new(event_id: event.id, now: now - 10.minutes, env: env, client: client), results)
+
+        begin
+          expect(in_call.pop(timeout: 10)).to eq(:sending)
+          ActiveRecord::Base.connection.select_value("SELECT pg_terminate_backend(#{worker_pid})") # failover / restart / disconnect
+          expect(wait_until { send_lock_holders.zero? }).to be(true) # PostgreSQL dropped the advisory lock with the session
+
+          expect { activate_jan!(account: true) }.to raise_error(Payroll::PeriodOwnershipFence::Error) do |error|
+            expect([ error.code, error.status ]).to eq([ "post_boundary_delivery_in_flight", :conflict ])
+            expect(error.details[:outstanding_sends]).to eq(1) # the durable SEND_STARTED record, not the lock or the claim window
+          end
+          expect(PayrollPeriodOwnershipFence.count).to eq(0)
+        ensure
+          finish << :done
+          stop(worker)
+        end
+
+        # Reconcile: a retry delivers the event (idempotent at Cornerstone), which ends the unresolved send.
+        PayrollOutboxEvent.where(id: event.id, delivery_status: %w[pending failed]).update_all(next_delivery_attempt_at: nil)
+        retry_client = ->(*_args) { Struct.new(:code).new("200") }
+        Payroll::OutboxDispatcher.new(event_id: event.id, now: now, env: env, client: retry_client).call
+        expect(event.reload.delivery_status).to eq("delivered")
+        expect(activate_jan!(account: true).fence.state).to eq("fenced")
+      end
+
+      def send_lock_holders
+        ActiveRecord::Base.connection.select_value(<<~SQL.squish).to_i
+          SELECT COUNT(*) FROM pg_locks
+          WHERE locktype = 'advisory' AND granted AND mode = 'ShareLock'
+            AND classid = 0 AND objid = #{described_class::SEND_LOCK_KEY}
+        SQL
       end
 
       it "stops a worker that was paused after its claim from sending once activation has committed" do

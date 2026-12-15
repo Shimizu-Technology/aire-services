@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "net/http"
+require "resolv"
 
 module Payroll
   class OutboxDispatcher
@@ -10,10 +11,19 @@ module Payroll
     READ_TIMEOUT = 10
     WRITE_TIMEOUT = 10
     CLAIM_TIMEOUT = 1.minute
-    # Worst-case HTTP time (connect, write, read). A send may only begin while it can still
-    # finish inside CLAIM_TIMEOUT, which fence activation relies on to treat older claims as resolved.
+    # A best-effort bound, not a guarantee: the three socket timeouts are per operation, not a total request
+    # deadline, so a call can outlast their sum. A send is only started while its claim is younger than
+    # MAX_CLAIM_AGE_BEFORE_SEND; what actually keeps activation from racing a send is the send lock plus the
+    # durable SEND_STARTED record below, not this window.
     SEND_BUDGET = (OPEN_TIMEOUT + WRITE_TIMEOUT + READ_TIMEOUT).seconds
     MAX_CLAIM_AGE_BEFORE_SEND = CLAIM_TIMEOUT - SEND_BUDGET
+    # Durable send ledger (audit rows), written only for sends that can be post-boundary. SEND_STARTED is
+    # committed under the send lock immediately before the HTTP call and survives a lost database session.
+    # SEND_RESOLVED marks the attempt as definitively not applied (a refusal or a failure before the
+    # request left). An attempt that ended ambiguously (timeout after sending, a reset, a 5xx) is never
+    # resolved by a later failure; it ends when the event is delivered.
+    SEND_STARTED = "payroll_outbox_event.send_started"
+    SEND_RESOLVED = "payroll_outbox_event.send_resolved"
     ENQUEUE_RESERVATION_TIMEOUT = 5.minutes
     DELIVERY_BATCH_SIZE = 100
 
@@ -89,13 +99,23 @@ module Payroll
       event = claim_event!
       return event if event.is_a?(Hash)
 
-      response = with_send_lock(event) do
+      response = with_send_lock(event) do |guarded|
         # Re-checked under the send lock: the claim may have gone stale, or activation may have committed
         # while this worker waited. Past this point activation cannot commit until the call below ends.
         next claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
         next fenced_result(event) if PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: nil)
 
-        client.call(endpoint_uri, event.payload, request_headers(event))
+        uri = endpoint_uri
+        headers = request_headers(event)
+        record_send_started!(event) if guarded
+        begin
+          http_response = client.call(uri, event.payload, headers)
+        rescue StandardError => e
+          resolve_send!(event) if guarded && definitive_failure?(e)
+          raise
+        end
+        resolve_send!(event) if guarded && Integer(http_response.code).between?(400, 499)
+        http_response
       end
       return response if response.is_a?(Hash)
 
@@ -140,18 +160,65 @@ module Payroll
     # Holds the shared send lock on one leased database connection from the final fence check until the
     # send has ended (success, error or timeout), and releases it on that same connection. A period that
     # ended before today (Guam) can never be on or after a boundary that activation accepts, so those
-    # sends skip it.
+    # sends skip it (and yield `false`). The lock is released if the session dies, so it is not the only
+    # protection: see SEND_STARTED.
     def with_send_lock(event)
       period = event.payroll_calendar_period
-      return yield unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+      return yield(false) unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
 
       ActiveRecord::Base.connection_pool.with_connection do |connection|
-        connection.execute("SELECT pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
         begin
-          yield
+          connection.execute("SELECT pg_advisory_lock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+          yield(true)
         ensure
-          connection.execute("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+          release_send_lock!(connection)
         end
+      end
+    end
+
+    # Unlock on the same connection. If it cannot be confirmed (the call raised, or the server says this
+    # session did not hold the lock) the connection is discarded, so a stray lock can never outlive it.
+    def release_send_lock!(connection)
+      released = connection.select_value("SELECT pg_advisory_unlock_shared(#{PeriodOwnershipFence::SEND_LOCK_KEY})")
+      discard_connection(connection) unless released == true
+    rescue StandardError
+      discard_connection(connection)
+    end
+
+    def discard_connection(connection)
+      connection.disconnect!
+    rescue StandardError => e
+      Rails.logger.error("Outbox send lock connection could not be discarded: #{e.class}")
+    end
+
+    def record_send_started!(event)
+      record_send_ledger!(SEND_STARTED, event)
+    end
+
+    def resolve_send!(event)
+      record_send_ledger!(SEND_RESOLVED, event)
+    rescue StandardError => e
+      # Left unresolved on purpose: activation keeps refusing until a retry delivers the event.
+      Rails.logger.error("Outbox send could not be marked resolved: #{e.class}")
+    end
+
+    def record_send_ledger!(action, event)
+      AuditLog.record!(
+        action: action, actor: nil, actor_kind: "system", source: "system", event_category: "integration",
+        auditable: event, mark_domain_recorded: false,
+        metadata: { event_id: event.event_id, attempt: event.delivery_attempts, claimed_at: @claimed_at&.iso8601(6) }.compact
+      )
+    end
+
+    # Failures that prove the request never reached Cornerstone, or that it refused it. A timeout after
+    # sending, a reset, EOF or a 5xx may have been applied, so those stay unresolved.
+    def definitive_failure?(error)
+      case error
+      when ConfigurationError, Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH,
+           SocketError, Resolv::ResolvError
+        true
+      when DeliveryError then error.response_status.to_i.between?(400, 499)
+      else false
       end
     end
 

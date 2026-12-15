@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "net/http"
+require "resolv"
 
 module Payroll
   # Asks Cornerstone Payroll to change one published period's lock time.
@@ -84,8 +85,10 @@ module Payroll
       raise Unavailable, "Cornerstone returned HTTP #{status}" if status >= 500
 
       Response.new(status: status, body: response.body)
-    rescue Net::OpenTimeout
-      raise NotSent, "Cornerstone connection timed out"
+    rescue Net::OpenTimeout, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, SocketError, Resolv::ResolvError => e
+      # The connection never opened, so nothing was sent. A reset, EOF or read/write timeout after
+      # connecting is different: Cornerstone may already have received and applied the request.
+      raise NotSent, "Cornerstone connection could not be established (#{e.class.name})"
     rescue Net::ReadTimeout, Net::WriteTimeout
       raise Unconfirmed, "Cornerstone lock-time request timed out; its outcome is unknown"
     rescue Unavailable
