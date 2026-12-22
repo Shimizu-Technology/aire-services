@@ -60,6 +60,10 @@ module Payroll
       return replay_result(replay) if replay
 
       raise ConflictError, "The payroll calendar changed concurrently; fetch the current version and try again"
+    rescue LockReopen::ConflictError => e
+      raise ConflictError, e.message
+    rescue LockReopen::BusyError => e
+      raise BusyError, e.message
     rescue ActiveRecord::StatementInvalid => e
       raise unless defined?(PG::ExclusionViolation) && e.cause.is_a?(PG::ExclusionViolation)
 
@@ -175,6 +179,11 @@ module Payroll
       override? && attributes.dig(:cutoff_override, "action") == "lock_now"
     end
 
+    # Cornerstone reopening a period AIRE already locked (see LockReopen).
+    def reopen?
+      override? && attributes.dig(:cutoff_override, "action") == "reopen"
+    end
+
     # Policy publications may omit cutoff_source (older Cornerstone builds).
     # An override must say so explicitly and carry its policy evidence; any
     # other mismatch with the policy is rejected by the model's strict check.
@@ -199,11 +208,15 @@ module Payroll
       raise ArgumentError, "cutoff_override must be an object" unless raw.respond_to?(:to_h)
 
       details = raw.to_h.deep_stringify_keys
-      unsupported = details.keys - %w[override_id action reason set_at set_by previous_cutoff_at]
+      unsupported = details.keys - %w[override_id action reason set_at set_by previous_cutoff_at supersedes_payroll_batch_id]
       raise ArgumentError, "cutoff_override contains unsupported fields" if unsupported.any?
       unless PayrollCalendarPeriod::OVERRIDE_ACTIONS.include?(details["action"].to_s)
-        raise ArgumentError, "cutoff_override action must be lock_now or change"
+        raise ArgumentError, "cutoff_override action must be lock_now, change or reopen"
       end
+      reopen = details["action"].to_s == "reopen"
+      superseded_batch_id = details["supersedes_payroll_batch_id"].to_s.strip
+      raise ArgumentError, "A reopen must name the payroll batch it replaces" if reopen && superseded_batch_id.blank?
+      raise ArgumentError, "Only a reopen can name a payroll batch to replace" if !reopen && details.key?("supersedes_payroll_batch_id")
       reason = details["reason"].to_s.strip
       raise ArgumentError, "cutoff_override reason is required" if reason.blank?
       raise ArgumentError, "cutoff_override reason is too long" if reason.length > 500
@@ -222,7 +235,8 @@ module Payroll
         "reason" => reason,
         "set_at" => parse_time!(details.fetch("set_at"), "cutoff_override set_at").iso8601,
         "previous_cutoff_at" => details["previous_cutoff_at"].presence && parse_time!(details["previous_cutoff_at"], "cutoff_override previous_cutoff_at").iso8601,
-        "set_by" => set_by.slice("name", "system", "role").transform_values { |value| value.to_s.strip.first(120) }
+        "set_by" => set_by.slice("name", "system", "role").transform_values { |value| value.to_s.strip.first(120) },
+        "supersedes_payroll_batch_id" => (superseded_batch_id.first(128) if reopen)
       }.compact
     rescue KeyError => e
       raise ArgumentError, "cutoff_override #{e.key} is required"
@@ -288,6 +302,7 @@ module Payroll
 
     def create!
       raise ConflictError, "The first schedule version must be 1" unless attributes.fetch(:schedule_version) == 1
+      raise ConflictError, "This period is not locked, so there is nothing to reopen" if reopen?
       fence_late_lock_now!(nil)
 
       reject_overlap!
@@ -305,7 +320,9 @@ module Payroll
         cutoff_at: period.cutoff_at.iso8601,
         override_id: period.cutoff_override&.fetch("override_id", nil)
       }
-      if period.status == "finalized" || period.cutoff_at <= now
+      if reopen?
+        @reopen = LockReopen.new(period: period, attributes: attributes, now: now)
+      elsif period.status == "finalized" || period.cutoff_at <= now
         raise ConflictError, "A payroll period cannot be revised after its cutoff"
       end
 
@@ -320,6 +337,7 @@ module Payroll
         raise ConflictError, "schedule_version must be #{expected_version} or later"
       end
       fence_late_lock_now!(period)
+      @reopen&.call!
 
       reject_overlap!(excluding: period)
       reject_invalid_settlement_routes!(period)
@@ -328,12 +346,14 @@ module Payroll
         @previous_overtime_policy = period.overtime_policy.deep_dup
         period.allow_weekly_overtime_policy_upgrade = true
       end
+      reopened = @reopen ? { payroll_batch: nil, finalized_at: nil } : {}
       period.update!(period_attributes.merge(
         status: "scheduled",
         next_finalization_attempt_at: attributes.fetch(:cutoff_at),
         finalization_attempts: 0,
         last_finalization_attempt_at: nil,
-        last_finalization_error: nil
+        last_finalization_error: nil,
+        **reopened
       ))
       period
     end

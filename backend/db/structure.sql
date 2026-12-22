@@ -202,7 +202,44 @@ BEGIN
     RAISE EXCEPTION 'payroll calendar periods cannot be deleted';
   END IF;
 
+  -- A superseded batch never becomes a period's batch again.
+  IF NEW.payroll_batch_id IS NOT NULL
+     AND NEW.payroll_batch_id IS DISTINCT FROM OLD.payroll_batch_id
+     AND EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.payroll_batch_id) THEN
+    RAISE EXCEPTION 'a superseded payroll batch cannot be attached to a period';
+  END IF;
+
   IF OLD.status = 'finalized' THEN
+    -- The only way out of finalized: an audited lock reopen that
+    -- supersedes this period's batch in the same transaction, keeps the
+    -- period's identity and dates, and sets a later, future cutoff.
+    IF NEW.status = 'scheduled'
+       AND NEW.payroll_batch_id IS NULL
+       AND NEW.finalized_at IS NULL
+       AND OLD.payroll_batch_id IS NOT NULL
+       AND NEW.schedule_version > OLD.schedule_version
+       AND NEW.cutoff_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+       AND NEW.external_pay_period_id IS NOT DISTINCT FROM OLD.external_pay_period_id
+           AND NEW.start_date IS NOT DISTINCT FROM OLD.start_date
+           AND NEW.end_date IS NOT DISTINCT FROM OLD.end_date
+           AND NEW.pay_date IS NOT DISTINCT FROM OLD.pay_date
+           AND NEW.time_zone IS NOT DISTINCT FROM OLD.time_zone
+           AND NEW.cutoff_days_before IS NOT DISTINCT FROM OLD.cutoff_days_before
+           AND NEW.schema_version IS NOT DISTINCT FROM OLD.schema_version
+           AND NEW.cutoff_rule IS NOT DISTINCT FROM OLD.cutoff_rule
+           AND NEW.cutoff_days IS NOT DISTINCT FROM OLD.cutoff_days
+           AND NEW.previous_regular_pay_date IS NOT DISTINCT FROM OLD.previous_regular_pay_date
+           AND NEW.lock_mode IS NOT DISTINCT FROM OLD.lock_mode
+           AND NEW.cutoff_enforcement_starts_on IS NOT DISTINCT FROM OLD.cutoff_enforcement_starts_on
+       AND EXISTS (
+         SELECT 1 FROM payroll_batch_supersessions s
+         WHERE s.payroll_batch_id = OLD.payroll_batch_id
+           AND s.payroll_calendar_period_id = OLD.id
+           AND s.publication_id = NEW.publication_id
+           AND s.new_cutoff_at = NEW.cutoff_at
+       ) THEN
+      RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'finalized payroll calendar periods are immutable';
   END IF;
 
@@ -381,6 +418,23 @@ $$;
 
 
 --
+-- Name: refuse_superseded_payroll_batch_receipt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.refuse_superseded_payroll_batch_receipt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  PERFORM 1 FROM payroll_batches WHERE id = NEW.payroll_batch_id FOR SHARE;
+  IF EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.payroll_batch_id) THEN
+    RAISE EXCEPTION 'payroll batch % was superseded by a lock reopen', NEW.payroll_batch_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: require_audited_manual_calendar_lock(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -405,6 +459,27 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'manual calendar finalization requires an explicit audited manual lock with a persisted actor and reason';
     END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: require_payroll_batch_reopen_generation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.require_payroll_batch_reopen_generation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF COALESCE(NEW.payload->>'purpose', 'regular') = 'regular' AND NEW.reopen_generation <> (
+    SELECT count(*) FROM payroll_batches b
+    JOIN payroll_batch_supersessions s ON s.payroll_batch_id = b.id
+    WHERE b.start_date = NEW.start_date AND b.end_date = NEW.end_date
+      AND COALESCE(b.payload->>'purpose', 'regular') = 'regular'
+  ) THEN
+    RAISE EXCEPTION 'a regular payroll batch must follow every superseded batch for its dates';
   END IF;
   RETURN NEW;
 END;
@@ -1052,6 +1127,48 @@ ALTER SEQUENCE public.payroll_batch_processing_events_id_seq OWNED BY public.pay
 
 
 --
+-- Name: payroll_batch_supersessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payroll_batch_supersessions (
+    id bigint NOT NULL,
+    payroll_batch_id bigint NOT NULL,
+    payroll_calendar_period_id bigint NOT NULL,
+    reopen_id uuid NOT NULL,
+    publication_id uuid NOT NULL,
+    schedule_version integer NOT NULL,
+    reason text NOT NULL,
+    set_by jsonb NOT NULL,
+    previous_cutoff_at timestamp(6) without time zone NOT NULL,
+    new_cutoff_at timestamp(6) without time zone NOT NULL,
+    superseded_at timestamp(6) without time zone NOT NULL,
+    created_at timestamp(6) without time zone NOT NULL,
+    CONSTRAINT check_payroll_batch_supersession_actor CHECK (((jsonb_typeof(set_by) = 'object'::text) AND (length(btrim(COALESCE((set_by ->> 'name'::text), ''::text))) > 0))),
+    CONSTRAINT check_payroll_batch_supersession_cutoff CHECK ((new_cutoff_at > previous_cutoff_at)),
+    CONSTRAINT check_payroll_batch_supersession_reason CHECK (((length(btrim(reason)) > 0) AND (length(reason) <= 500)))
+);
+
+
+--
+-- Name: payroll_batch_supersessions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.payroll_batch_supersessions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: payroll_batch_supersessions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.payroll_batch_supersessions_id_seq OWNED BY public.payroll_batch_supersessions.id;
+
+
+--
 -- Name: payroll_batches; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1071,6 +1188,7 @@ CREATE TABLE public.payroll_batches (
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
     allocation_contract_version character varying,
+    reopen_generation integer DEFAULT 0 NOT NULL,
     CONSTRAINT check_payroll_batches_date_order CHECK ((end_date >= start_date))
 );
 
@@ -3054,6 +3172,13 @@ ALTER TABLE ONLY public.payroll_batch_processing_events ALTER COLUMN id SET DEFA
 
 
 --
+-- Name: payroll_batch_supersessions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions ALTER COLUMN id SET DEFAULT nextval('public.payroll_batch_supersessions_id_seq'::regclass);
+
+
+--
 -- Name: payroll_batches id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -3512,6 +3637,14 @@ ALTER TABLE ONLY public.payroll_batch_processing_events
 
 
 --
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT payroll_batch_supersessions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: payroll_batches payroll_batches_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3928,6 +4061,13 @@ CREATE INDEX idx_manual_allocation_revisions_recording ON public.payroll_manual_
 --
 
 CREATE INDEX idx_on_export_type_start_date_end_date_1234e92c05 ON public.report_exports USING btree (export_type, start_date, end_date);
+
+
+--
+-- Name: idx_on_payroll_calendar_period_id_cd4132c85f; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_on_payroll_calendar_period_id_cd4132c85f ON public.payroll_batch_supersessions USING btree (payroll_calendar_period_id);
 
 
 --
@@ -4659,10 +4799,38 @@ CREATE INDEX index_payroll_batch_processing_events_on_payroll_batch_id ON public
 
 
 --
+-- Name: index_payroll_batch_supersessions_on_payroll_batch_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_payroll_batch_id ON public.payroll_batch_supersessions USING btree (payroll_batch_id);
+
+
+--
+-- Name: index_payroll_batch_supersessions_on_publication_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_publication_id ON public.payroll_batch_supersessions USING btree (publication_id);
+
+
+--
+-- Name: index_payroll_batch_supersessions_on_reopen_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_reopen_id ON public.payroll_batch_supersessions USING btree (reopen_id);
+
+
+--
 -- Name: index_payroll_batches_on_cutoff_at; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX index_payroll_batches_on_cutoff_at ON public.payroll_batches USING btree (cutoff_at);
+
+
+--
+-- Name: index_payroll_batches_on_dates_and_reopen_generation; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batches_on_dates_and_reopen_generation ON public.payroll_batches USING btree (start_date, end_date, reopen_generation) WHERE (COALESCE((payload ->> 'purpose'::text), 'regular'::text) = 'regular'::text);
 
 
 --
@@ -4677,13 +4845,6 @@ CREATE INDEX index_payroll_batches_on_finalized_by_id ON public.payroll_batches 
 --
 
 CREATE UNIQUE INDEX index_payroll_batches_on_public_id ON public.payroll_batches USING btree (public_id);
-
-
---
--- Name: index_payroll_batches_on_start_date_and_end_date; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX index_payroll_batches_on_start_date_and_end_date ON public.payroll_batches USING btree (start_date, end_date) WHERE (COALESCE((payload ->> 'purpose'::text), 'regular'::text) = 'regular'::text);
 
 
 --
@@ -5562,10 +5723,38 @@ CREATE TRIGGER payroll_batch_processing_events_append_only BEFORE DELETE OR UPDA
 
 
 --
+-- Name: payroll_batch_processing_events payroll_batch_processing_events_live_batch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_processing_events_live_batch BEFORE INSERT ON public.payroll_batch_processing_events FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_payroll_batch_receipt();
+
+
+--
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_supersessions_append_only BEFORE DELETE OR UPDATE ON public.payroll_batch_supersessions FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_prevent_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_supersessions_prevent_truncate BEFORE TRUNCATE ON public.payroll_batch_supersessions FOR EACH STATEMENT EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
 -- Name: payroll_batches payroll_batches_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER payroll_batches_append_only BEFORE DELETE OR UPDATE ON public.payroll_batches FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_batches payroll_batches_reopen_generation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batches_reopen_generation BEFORE INSERT ON public.payroll_batches FOR EACH ROW EXECUTE FUNCTION public.require_payroll_batch_reopen_generation();
 
 
 --
@@ -5601,6 +5790,13 @@ CREATE TRIGGER payroll_calendar_periods_cutoff_guard BEFORE DELETE OR UPDATE ON 
 --
 
 CREATE TRIGGER payroll_entry_processing_events_append_only BEFORE DELETE OR UPDATE ON public.payroll_entry_processing_events FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_entry_processing_events payroll_entry_processing_events_live_batch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_entry_processing_events_live_batch BEFORE INSERT ON public.payroll_entry_processing_events FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_payroll_batch_receipt();
 
 
 --
@@ -5852,6 +6048,14 @@ ALTER TABLE ONLY public.payroll_payment_attestations
 
 ALTER TABLE ONLY public.payroll_obligation_corrections
     ADD CONSTRAINT fk_rails_1080e33d60 FOREIGN KEY (payroll_batch_entry_id) REFERENCES public.payroll_batch_entries(id);
+
+
+--
+-- Name: payroll_batch_supersessions fk_rails_1a492784a9; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT fk_rails_1a492784a9 FOREIGN KEY (payroll_batch_id) REFERENCES public.payroll_batches(id);
 
 
 --
@@ -6447,6 +6651,14 @@ ALTER TABLE ONLY public.payroll_payment_attestation_events
 
 
 --
+-- Name: payroll_batch_supersessions fk_rails_f1c1110ab2; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT fk_rails_f1c1110ab2 FOREIGN KEY (payroll_calendar_period_id) REFERENCES public.payroll_calendar_periods(id);
+
+
+--
 -- Name: payroll_entry_processing_events fk_rails_f227b6eccc; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6493,6 +6705,7 @@ ALTER TABLE ONLY public.payroll_period_ownership_fence_events
 SET search_path TO "$user", public;
 
 INSERT INTO "schema_migrations" (version) VALUES
+('20261222100000'),
 ('20261208100000'),
 ('20261115050100'),
 ('20261115040000'),

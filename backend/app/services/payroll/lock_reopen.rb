@@ -1,0 +1,244 @@
+# frozen_string_literal: true
+
+module Payroll
+  # Reopens a period AIRE already locked, when Cornerstone Payroll asks for it
+  # with a reopen publication (cutoff_override.action "reopen" naming the
+  # batch it replaces). Runs inside CalendarPeriodPublisher's transaction.
+  #
+  # Double-pay safety: the finalized batch is never deleted or rewritten. An
+  # append-only PayrollBatchSupersession marks it replaced, so it stops
+  # covering its dates (PayrollBatch.live) and its rows stop representing
+  # hours (PayrollBatchEntry.effective). Reopening is refused once anything
+  # could have paid those hours: a Cornerstone processing receipt, a manual
+  # paycheck, a late-hours payment, an owner payment report or a settlement
+  # decision made after the lock. A later locked period also blocks it.
+  #
+  # Lock order matches the scheduled finalizer: the publisher's advisory lock,
+  # then this period row (taken by the publisher), then the batch finalization
+  # advisory lock. Evidence commands take the batch lock first and refuse a
+  # superseded batch under it, so they either commit before this check sees
+  # them or see the supersession and stop.
+  class LockReopen
+    class ConflictError < StandardError; end
+    class BusyError < StandardError; end
+
+    LOCK_TIMEOUT = "5s"
+    REASON = "lock_reopened"
+    # Events that mean hours entered or left a payment path.
+    PAYMENT_EVENT_TYPES = %w[
+      imported committed payment_prepared payment_issued payment_failed payment_voided
+      payment_returned payment_cancelled settled marked_not_payable
+    ].freeze
+    # Routing AIRE does on its own; anything else is a person's decision.
+    AUTOMATIC_ROUTING_REASONS = [
+      "Next published regular payroll", "no_settlement_delta_at_target_cutoff", "held_again_at_target_cutoff", REASON
+    ].freeze
+
+    attr_reader :supersession
+
+    def initialize(period:, attributes:, now:)
+      @period = period
+      @attributes = attributes
+      @now = now
+      @details = attributes.fetch(:cutoff_override)
+    end
+
+    def call!
+      batch = validate_period!
+      take_batch_lock!
+      # Receipts take this row FOR SHARE first (refuse_superseded_payroll_batch_receipt),
+      # so one committed before this check sees it, and any later one sees the supersession.
+      PayrollBatch.lock.find(batch.id)
+      reject_claims!(batch)
+      @supersession = PayrollBatchSupersession.create!(
+        payroll_batch: batch,
+        payroll_calendar_period: @period,
+        reopen_id: @details.fetch("override_id"),
+        publication_id: @attributes.fetch(:publication_id),
+        schedule_version: @attributes.fetch(:schedule_version),
+        reason: @details.fetch("reason"),
+        set_by: @details.fetch("set_by"),
+        previous_cutoff_at: @period.cutoff_at,
+        new_cutoff_at: @attributes.fetch(:cutoff_at),
+        superseded_at: @now
+      )
+      reopen_settlement_cases!(batch)
+      record_audit!(batch)
+      @supersession
+    end
+
+    private
+
+    def validate_period!
+      batch = @period.payroll_batch
+      expected = @details["supersedes_payroll_batch_id"].to_s
+      unless @period.status == "finalized" && batch
+        raise ConflictError, "This period is not locked, so there is nothing to reopen"
+      end
+      unless batch.public_id == expected
+        raise ConflictError, "This period is locked as batch #{batch.public_id}, not #{expected}. Refresh and try again."
+      end
+      raise ConflictError, "Only scheduled locks can be reopened" unless @period.scheduled_lock_enforced?
+      raise ConflictError, "This batch was already reopened" if batch.superseded?
+      unless @attributes.fetch(:cutoff_at) > @period.cutoff_at
+        raise ConflictError, "The new lock time must be after the lock being reopened"
+      end
+
+      batch
+    end
+
+    def take_batch_lock!
+      connection = ActiveRecord::Base.connection
+      previous_timeout = connection.select_value("SHOW lock_timeout")
+      connection.execute("SET LOCAL lock_timeout = '#{LOCK_TIMEOUT}'")
+      connection.execute("SELECT pg_advisory_xact_lock(#{BatchFinalizer::ADVISORY_LOCK_KEY})")
+      connection.execute("SET LOCAL lock_timeout = #{connection.quote(previous_timeout)}")
+    rescue ActiveRecord::LockWaitTimeout, ActiveRecord::Deadlocked
+      raise BusyError, "Payroll finalization is busy. Retry this publication."
+    end
+
+    def reject_claims!(batch)
+      if batch.payroll_batch_processing_events.exists? || batch.payroll_entry_processing_events.exists?
+        refuse!("Cornerstone Payroll already imported or processed batch #{batch.public_id}")
+      end
+      later = PayrollBatch.regular.where("start_date > ?", @period.end_date).order(:start_date, :id).first
+      refuse!("A later pay period is already locked (#{later.public_id})") if later
+      kind = claim_kind(batch)
+      refuse!("A #{kind} for these hours was recorded after the lock") if kind
+    end
+
+    def claim_kind(batch)
+      cutoff = batch.cutoff_at
+      entry_ids = batch_entry_ids(batch)
+      return "manual paycheck" if overlapping?(PayrollManualAllocationRevision.where("recorded_at > ?", cutoff).distinct.pluck(:source_time_entry_id), entry_ids)
+
+      supplemental = PayrollBatchEntry.joins(:payroll_batch)
+        .where("payroll_batches.payload->>'purpose' = 'supplemental'")
+        .where("payroll_batch_entries.created_at > ?", cutoff)
+        .distinct.pluck(:source_time_entry_id)
+      return "late-hours payment" if overlapping?(supplemental, entry_ids) || PayrollLateHoursRetirement.exists?(origin_payroll_calendar_period: @period)
+
+      attested = PayrollPaymentAttestation.where("created_at > ? OR updated_at > ?", cutoff, cutoff).distinct.pluck(:time_entry_id)
+      return "owner payment report" if overlapping?(attested, entry_ids)
+
+      "settlement change" if settlement_changed?(batch)
+    end
+
+    def batch_entry_ids(batch)
+      (batch.payroll_batch_entries.distinct.pluck(:source_time_entry_id) +
+        batch.payroll_batch_exclusions.distinct.pluck(:source_time_entry_id)).to_set
+    end
+
+    def related_cases(batch)
+      PayrollSettlementCase.where(origin_payroll_batch: batch)
+        .or(PayrollSettlementCase.where(target_payroll_calendar_period: @period))
+        .or(PayrollSettlementCase.where(included_payroll_batch: batch))
+        .or(PayrollSettlementCase.where(original_work_date: @period.start_date..@period.end_date))
+    end
+
+    def settlement_changed?(batch)
+      related_cases(batch).includes(:payroll_settlement_case_events).find_each.any? do |settlement_case|
+        next true if settlement_case.destination_kind == "supplemental"
+        next true if settlement_case.status.in?(%w[settled not_payable])
+        next true if settlement_case.status == "in_payroll" && settlement_case.included_payroll_batch_id != batch.id
+
+        settlement_case.payroll_settlement_case_events.any? do |event|
+          next false unless event.occurred_at > batch.cutoff_at || event.created_at > batch.cutoff_at
+          next true if PAYMENT_EVENT_TYPES.include?(event.event_type)
+          next true if event.event_type == "included" && event.metadata["payroll_batch_id"] != batch.public_id
+
+          event.event_type.in?(%w[routed rerouted]) && !AUTOMATIC_ROUTING_REASONS.include?(event.metadata["reason"].to_s)
+        end
+      end
+    end
+
+    def overlapping?(entry_ids, batch_entry_ids)
+      return false if entry_ids.empty?
+      return true if entry_ids.any? { |id| batch_entry_ids.include?(id) }
+
+      range = @period.start_date..@period.end_date
+      TimeEntry.where(id: entry_ids).find_each.any? { |entry| PayableIntervals.overlaps?(entry, range) }
+    end
+
+    def refuse!(message)
+      raise ConflictError, "#{message}, so this lock can't be reopened. Use Pay late hours instead."
+    end
+
+    # The batch's own cases close as superseded, so its held time becomes
+    # ordinary approvable time again. Cases from earlier batches it took in,
+    # held again or sent back return to this period, so the next lock sees
+    # them exactly as the reopened one did.
+    def reopen_settlement_cases!(batch)
+      metadata = { reason: REASON, reopen_id: @supersession.reopen_id, payroll_batch_id: batch.public_id }
+      PayrollSettlementCase.where(origin_payroll_batch: batch).active.lock.order(:id).each do |settlement_case|
+        SettlementCaseCoordinator.transition!(
+          settlement_case, status: "superseded", resolved_at: @now, event_type: "superseded", actor: nil, metadata: metadata
+        )
+      end
+
+      PayrollSettlementCase.where.not(origin_payroll_batch: batch).where(target_payroll_calendar_period: @period)
+        .or(PayrollSettlementCase.where.not(origin_payroll_batch: batch).where(included_payroll_batch: batch))
+        .lock.order(:id).each do |settlement_case|
+          restore_to_period!(settlement_case, batch, metadata)
+        end
+
+      PayrollSettlementCase.where.not(origin_payroll_batch: batch)
+        .where(status: "open", destination_kind: "unassigned").lock.order(:id).each do |settlement_case|
+          last = settlement_case.payroll_settlement_case_events.reorder(:id).last
+          next unless last&.event_type == "rerouted" && last.metadata["payroll_batch_id"] == batch.public_id &&
+            last.metadata["reason"] == "no_settlement_delta_at_target_cutoff"
+
+          back_to_period!(settlement_case, metadata)
+        end
+    end
+
+    def restore_to_period!(settlement_case, batch, metadata)
+      last = settlement_case.payroll_settlement_case_events.reorder(:id).last
+      case settlement_case.status
+      when "in_payroll"
+        return unless settlement_case.included_payroll_batch_id == batch.id
+
+        back_to_period!(settlement_case, metadata)
+      when "superseded"
+        return unless last&.event_type == "superseded" && last.metadata["payroll_batch_id"] == batch.public_id &&
+          last.metadata["reason"] == "held_again_at_target_cutoff"
+
+        back_to_period!(settlement_case, metadata)
+      end
+    end
+
+    def back_to_period!(settlement_case, metadata)
+      SettlementCaseCoordinator.transition!(
+        settlement_case,
+        status: "scheduled",
+        destination_kind: "regular",
+        target_payroll_calendar_period: @period,
+        target_external_pay_period_id: @period.external_pay_period_id,
+        included_payroll_batch: nil,
+        resolved_at: nil,
+        action_due_on: @period.pay_date,
+        event_type: "rerouted",
+        actor: nil,
+        metadata: metadata.merge(target_external_pay_period_id: @period.external_pay_period_id)
+      )
+    end
+
+    def record_audit!(batch)
+      details = {
+        external_pay_period_id: @period.external_pay_period_id,
+        payroll_batch_id: batch.public_id,
+        reopen_id: @supersession.reopen_id,
+        reason: @supersession.reason,
+        set_by: @supersession.set_by,
+        previous_cutoff_at: @supersession.previous_cutoff_at.iso8601,
+        new_cutoff_at: @supersession.new_cutoff_at.iso8601,
+        schedule_version: @supersession.schedule_version,
+        publication_id: @supersession.publication_id
+      }
+      AuditLog.record!(action: "payroll_batch.superseded", actor: nil, actor_kind: "integration", source: "integration",
+                       event_category: "payroll", auditable: batch, metadata: details)
+      AuditLog.record!(action: "payroll_calendar_period.lock_reopened", actor: nil, actor_kind: "integration", source: "integration",
+                       event_category: "payroll", auditable: @period, metadata: details)
+    end
+  end
+end

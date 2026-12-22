@@ -87,6 +87,7 @@ module Payroll
         checksum = CanonicalPayload.checksum(payload)
         batch = PayrollBatch.create!(
           public_id: reference,
+          reopen_generation: reopen_generation,
           allocation_contract_version: result.fetch(:payload)[:allocation_contract_version],
           start_date: result.fetch(:start_date),
           end_date: result.fetch(:end_date),
@@ -362,6 +363,16 @@ module Payroll
       return unless (automated_cutoff || manual_calendar_lock) && payload.dig(:issues, :negative_adjustment_count).to_i.positive?
 
       true
+    end
+
+    # One more than the batches a lock reopen superseded for these dates.
+    def reopen_generation
+      return 0 if manual_processing
+
+      PayrollBatchSupersession.joins(:payroll_batch)
+        .where(payroll_batches: { start_date: start_date, end_date: end_date })
+        .where("COALESCE(payroll_batches.payload->>'purpose', 'regular') = 'regular'")
+        .count
     end
 
     def build_reference(cutoff)

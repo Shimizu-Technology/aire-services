@@ -8,7 +8,7 @@ class PayrollCalendarPeriod < ApplicationRecord
   LOCK_MODES = %w[manual scheduled].freeze
   STATUSES = %w[scheduled failed finalized].freeze
   CUTOFF_SOURCES = %w[policy override].freeze
-  OVERRIDE_ACTIONS = %w[lock_now change].freeze
+  OVERRIDE_ACTIONS = %w[lock_now change reopen].freeze
   # A lock-now publication carries the instant the admin chose. Delivery from
   # Cornerstone can lag that instant, so it stays acceptable for this long.
   LOCK_NOW_GRACE = 30.minutes
@@ -26,6 +26,7 @@ class PayrollCalendarPeriod < ApplicationRecord
            dependent: :restrict_with_error,
            inverse_of: :target_payroll_calendar_period
   has_one :payroll_settlement_reconciliation, dependent: :restrict_with_error
+  has_many :payroll_batch_supersessions, dependent: :restrict_with_error
 
   validates :external_pay_period_id, :start_date, :end_date, :pay_date, :cutoff_at,
             :publication_id, :request_checksum, presence: true
@@ -146,6 +147,9 @@ class PayrollCalendarPeriod < ApplicationRecord
       fields[:cutoff_override] = cutoff_override
     end
     fields[:overtime_policy] = overtime_policy if overtime_policy.present?
+    # Batches a lock reopen replaced, oldest first. Kept as evidence only.
+    reopens = payroll_batch_supersessions.includes(:payroll_batch).order(:id).to_a
+    fields[:lock_reopens] = reopens.map(&:as_contract_json) if reopens.any?
     if schema_version == "1.0"
       fields[:cutoff_days_before] = cutoff_days_before
     else

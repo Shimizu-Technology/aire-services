@@ -188,9 +188,10 @@ module Approvals
         periods = PayrollCalendarPeriod.scheduled_locks.where(cutoff_at: ..now)
           .or(PayrollCalendarPeriod.where(status: "finalized"))
           .overlapping(dates.min, dates.max).pluck(:start_date, :end_date)
-        periods += PayrollBatch.where("start_date <= ? AND end_date >= ?", dates.max, dates.min).pluck(:start_date, :end_date)
-        in_batch = PayrollBatchEntry.where(source_time_entry_id: entries.map(&:id)).distinct.pluck(:source_time_entry_id) +
-          PayrollBatchExclusion.where(source_time_entry_id: entries.map(&:id)).distinct.pluck(:source_time_entry_id)
+        periods += PayrollBatch.live.where("start_date <= ? AND end_date >= ?", dates.max, dates.min).pluck(:start_date, :end_date)
+        live_batches = PayrollBatch.live.select(:id)
+        in_batch = PayrollBatchEntry.where(payroll_batch_id: live_batches, source_time_entry_id: entries.map(&:id)).distinct.pluck(:source_time_entry_id) +
+          PayrollBatchExclusion.live.where(source_time_entry_id: entries.map(&:id)).distinct.pluck(:source_time_entry_id)
         entries.select do |entry|
           in_batch.include?(entry.id) || periods.any? { |starts_on, ends_on| entry.work_date.between?(starts_on, ends_on) }
         end.map(&:id).to_set

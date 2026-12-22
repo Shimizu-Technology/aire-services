@@ -99,7 +99,7 @@ class TimeEntry < ApplicationRecord
   # finalized payroll batch or an export that protects it.
   def payroll_locked?
     finalized_payroll_batches.exists? || active_payroll_exports.exists? ||
-      PayrollBatch.where.not(finalized_at: nil).where("start_date <= :date AND end_date >= :date", date: work_date).exists? ||
+      PayrollBatch.live.where.not(finalized_at: nil).where("start_date <= :date AND end_date >= :date", date: work_date).exists? ||
       Payroll::EntryCutoffWarnings.call([ self ]).include?(id)
   end
 
@@ -139,6 +139,7 @@ class TimeEntry < ApplicationRecord
 
     PayrollBatch.where(id: entry_batch_ids)
       .or(PayrollBatch.where(id: exclusion_batch_ids))
+      .live
       .where.not(finalized_at: nil)
       .distinct
   end

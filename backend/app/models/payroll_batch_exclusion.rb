@@ -16,6 +16,9 @@ class PayrollBatchExclusion < ApplicationRecord
           dependent: :restrict_with_error,
           inverse_of: :origin_payroll_batch_exclusion
 
+  # Exclusions of batches a lock reopen did not supersede.
+  scope :live, -> { where.not(payroll_batch_id: PayrollBatchSupersession.select(:payroll_batch_id)) }
+
   validates :source_time_entry_id, :source_user_id, :reason, presence: true
   validates :source_user_uuid,
             format: { with: /\A[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i },

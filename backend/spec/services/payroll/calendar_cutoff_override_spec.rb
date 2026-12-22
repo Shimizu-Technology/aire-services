@@ -54,7 +54,9 @@ RSpec.describe Payroll::CalendarPeriodPublisher, "admin lock times" do
     incomplete = override_publication(base, cutoff_at: moved)
     {
       incomplete.merge(cutoff_override: incomplete[:cutoff_override].merge(reason: " ")) => /reason is required/,
-      incomplete.merge(cutoff_override: incomplete[:cutoff_override].merge(action: "reopen")) => /lock_now or change/,
+      incomplete.merge(cutoff_override: incomplete[:cutoff_override].merge(action: "unlock")) => /lock_now, change or reopen/,
+      incomplete.merge(cutoff_override: incomplete[:cutoff_override].merge(action: "reopen")) => /must name the payroll batch/,
+      incomplete.merge(cutoff_override: incomplete[:cutoff_override].merge(supersedes_payroll_batch_id: "AIRE-PAY-X")) => /Only a reopen/,
       incomplete.merge(cutoff_override: incomplete[:cutoff_override].except(:set_by)) => /set_by/,
       incomplete.except(:policy_cutoff_at) => /policy_cutoff_at is required/,
       incomplete.merge(cutoff_source: "admin") => /cutoff_source must be policy or override/

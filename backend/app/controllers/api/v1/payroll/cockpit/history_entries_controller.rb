@@ -48,7 +48,7 @@ module Api
               .where.not(source_time_entry_id: current_ids).select(:source_time_entry_id)
             allocated_ids = PayrollManualAllocation.active.where(work_date: ..through_date)
               .where.not(time_entry_id: current_ids).select(:time_entry_id)
-            pending_ids = PayrollBatchExclusion.where(reason: PayrollBatchExclusion::CARRYOVER_REASONS)
+            pending_ids = PayrollBatchExclusion.live.where(reason: PayrollBatchExclusion::CARRYOVER_REASONS)
               .where("held_total_hours > 0")
               .where("snapshot->>'work_date' IS NULL OR snapshot->>'work_date' <= ?", through_date.iso8601)
               .where.not(source_time_entry_id: current_ids).select(:source_time_entry_id)

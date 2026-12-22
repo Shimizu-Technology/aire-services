@@ -500,7 +500,7 @@ module Payroll
             .pluck(:id)
         end
         represented_batch_ids = PayrollBatchEntry.effective.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id)
-        represented_batch_ids.concat(PayrollBatchExclusion.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id))
+        represented_batch_ids.concat(PayrollBatchExclusion.live.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id))
         period_ids.concat(PayrollCalendarPeriod.where(status: "finalized", payroll_batch_id: represented_batch_ids).pluck(:id))
         PayrollCalendarPeriod
           .where(id: period_ids.uniq)

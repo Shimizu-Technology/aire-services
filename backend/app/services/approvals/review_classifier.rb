@@ -209,7 +209,7 @@ module Approvals
           .pluck(:auditable_id, :action, :actor_name)
           .group_by(&:first)
         dates = @segments.map(&:work_date).compact
-        @batch_ranges = dates.empty? ? [] : PayrollBatch.where("start_date <= ? AND end_date >= ?", dates.max, dates.min).pluck(:start_date, :end_date)
+        @batch_ranges = dates.empty? ? [] : PayrollBatch.live.where("start_date <= ? AND end_date >= ?", dates.max, dates.min).pluck(:start_date, :end_date)
         @cutoff_warning_ids = Payroll::EntryCutoffWarnings.call(@segments)
         @cutoffs = load_cutoffs
         @overlapping_ids = TimeEntryOverlap.overlapping_ids(@segments)
@@ -303,7 +303,7 @@ module Approvals
         return [] if clocks.empty?
 
         range = clocks.map(&:clock_in_at).min..clocks.map(&:clock_out_at).max
-        PayrollCalendarPeriod.where(cutoff_at: range).pluck(:cutoff_at) + PayrollBatch.where(cutoff_at: range).pluck(:cutoff_at)
+        PayrollCalendarPeriod.where(cutoff_at: range).pluck(:cutoff_at) + PayrollBatch.live.where(cutoff_at: range).pluck(:cutoff_at)
       end
     end
   end
