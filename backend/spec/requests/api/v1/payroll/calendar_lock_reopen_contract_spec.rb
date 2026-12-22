@@ -113,4 +113,99 @@ RSpec.describe "Payroll lock reopen publication contract", type: :request do
     expect(response.parsed_body).to include("status" => "superseded")
     expect(PayrollBatchProcessingEvent.where(payroll_batch: batch)).to be_empty
   end
+
+  describe "reopen guards over HTTP" do
+    let(:dates) { ended_period_dates }
+    let(:base) { policy_publication(dates) }
+    let(:period) { PayrollCalendarPeriod.find_by!(external_pay_period_id: base.fetch(:external_pay_period_id)) }
+
+    def lock!
+      configure_lock_rollout!(dates)
+      Payroll::CalendarPeriodPublisher.new(base).call
+      @locked_at = (PayrollClockHelpers.database_clock + 1.second).change(usec: 0)
+      PayrollClockHelpers.wait_for_database_cutoff(@locked_at)
+      Payroll::CalendarPeriodPublisher.new(override_publication(base, cutoff_at: @locked_at, action: "lock_now")).call
+      travel_to(@locked_at + 1.minute) { Payroll::ScheduledCutoffFinalizer.call_due }
+      period.reload.payroll_batch
+    end
+
+    def reopen_body(batch, **changes)
+      publication = override_publication(base, cutoff_at: Time.iso8601(base.fetch(:cutoff_at)), action: "reopen", version: 3)
+      publication[:cutoff_override][:supersedes_payroll_batch_id] = batch.public_id
+      publication[:cutoff_override][:previous_cutoff_at] = @locked_at.iso8601
+      publication.merge(changes)
+    end
+
+    it "refuses a reopen that also changes the payday with a 409, and keeps the batch" do
+      batch = lock!
+      body = reopen_body(batch, pay_date: (dates.fetch(:pay_date) + 1).iso8601)
+      put "/api/v1/payroll/calendar_periods/#{base.fetch(:external_pay_period_id)}", params: body.to_json, headers: headers
+
+      expect(response).to have_http_status(:conflict)
+      expect(response.parsed_body.fetch("error")).to match(/only move the lock time.*pay date/)
+      expect(period.reload).to have_attributes(status: "finalized", payroll_batch_id: batch.id)
+      expect(batch.reload).not_to be_superseded
+    end
+
+    it "accepts a reopen that keeps every protected field" do
+      batch = lock!
+      put "/api/v1/payroll/calendar_periods/#{base.fetch(:external_pay_period_id)}", params: reopen_body(batch).to_json, headers: headers
+
+      expect(response).to have_http_status(:ok).or have_http_status(:created)
+      expect(batch.reload).to be_superseded
+    end
+
+    it "makes a manual admin finalization of a later range wait for the reopened period" do
+      batch = lock!
+      put "/api/v1/payroll/calendar_periods/#{base.fetch(:external_pay_period_id)}", params: reopen_body(batch).to_json, headers: headers
+      expect(batch.reload).to be_superseded
+      admin = create(:user, :admin)
+      later_start = dates.fetch(:end_date) + 1
+      later_end = later_start.day == 1 ? later_start.change(day: 15) : later_start.end_of_month
+
+      expect do
+        post "/api/v1/admin/payroll_batches", params: { start_date: later_start.iso8601, end_date: later_end.iso8601 },
+          headers: { "Authorization" => "Bearer test_token_#{admin.id}" }
+      end.not_to change(PayrollBatch, :count)
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(response.parsed_body.fetch("error")).to match(/Waiting for the reopened period/)
+    end
+
+    it "lets an operator finish locking a failed reopened period, while later periods show they are waiting" do
+      next_start = dates.fetch(:end_date) + 1
+      next_end = next_start.day == 1 ? next_start.change(day: 15) : next_start.end_of_month
+      batch = lock!
+      later = policy_publication({ start_date: next_start, end_date: next_end, pay_date: next_end + 10 },
+        external_id: "6c6f636b-0000-4000-8000-0000000000f4")
+      Payroll::CalendarPeriodPublisher.new(later).call
+      put "/api/v1/payroll/calendar_periods/#{base.fetch(:external_pay_period_id)}", params: reopen_body(batch).to_json, headers: headers
+      expect(batch.reload).to be_superseded
+      # The new lock failed and its retries ran out.
+      PayrollCalendarPeriod.where(id: period.id).update_all(status: "failed", next_finalization_attempt_at: nil, last_finalization_error: "Source ledger was busy")
+
+      later_period = PayrollCalendarPeriod.find_by!(external_pay_period_id: later.fetch(:external_pay_period_id))
+      expect(later_period.as_contract_json[:waiting_on_reopen]).to include(
+        external_pay_period_id: period.external_pay_period_id, message: /Waiting for the reopened period/
+      )
+      expect(Payroll::PeriodHandoffState.new(later_period).as_json[:waiting_on_reopen]).to include(start_date: dates.fetch(:start_date).iso8601)
+
+      travel_to(Time.iso8601(base.fetch(:cutoff_at)) + 1.minute) do
+        expect(Payroll::ScheduledCutoffFinalizer.call_due).to be_empty
+        expect(period.reload).to have_attributes(status: "failed", payroll_batch_id: nil)
+
+        admin = create(:user, :admin, is_active: true, personal_access_enabled: true)
+        grant = PayrollIntegrationGrant.issue!(user: admin, capabilities: %w[payroll_finalization])
+        cockpit = { "X-Payroll-Shared-Secret" => secret, "X-Aire-Delegation-Token" => grant.issued_token,
+                    "Content-Type" => "application/json" }
+        post "/api/v1/payroll/cockpit/periods/#{period.external_pay_period_id}/finalize",
+          params: { command_id: SecureRandom.uuid, expected_version: period.lock_version, reason: "Finish the reopened lock" }.to_json,
+          headers: cockpit
+        expect(response).to have_http_status(:accepted)
+        expect(response.parsed_body.dig("result", "status")).to eq("finalized")
+        expect(period.reload).to have_attributes(status: "finalized")
+        expect(period.payroll_batch).to have_attributes(reopen_generation: 1)
+        expect(later_period.reload.as_contract_json).not_to have_key(:waiting_on_reopen)
+      end
+    end
+  end
 end

@@ -32,10 +32,15 @@ module Payroll
 
     attr_reader :period_id, :now
 
-    def initialize(period_id:, now: Time.current, reconcile_settlement_cases: true)
+    # force_retry is only for an operator's audited "Finish locking hours"
+    # (Cockpit PeriodsController#finalize): a failed period past its cutoff is
+    # retried now, even with no retry scheduled or while in backoff. Payroll
+    # order still holds (BatchFinalizer's out-of-order and reopen checks).
+    def initialize(period_id:, now: Time.current, reconcile_settlement_cases: true, force_retry: false)
       @period_id = period_id
       @now = now
       @reconcile_settlement_cases = reconcile_settlement_cases
+      @force_retry = force_retry
     end
 
     def call
@@ -107,6 +112,7 @@ module Payroll
     def due?(period)
       return false if period.cutoff_at > now
       return true if period.status == "scheduled"
+      return true if @force_retry && period.status == "failed"
 
       period.status == "failed" && period.next_finalization_attempt_at.present? && period.next_finalization_attempt_at <= now
     end

@@ -107,22 +107,29 @@ module Payroll
       return event if event.is_a?(Hash)
 
       response = with_send_lock(event) do |lock_connection|
-        guarded = !lock_connection.nil?
+        # The ledger is for sends that can be post-boundary; a finalized-batch event
+        # of an ended period takes the lock only so a lock reopen can wait for it.
+        guarded = !lock_connection.nil? && @post_boundary
         # Re-checked under the send lock: the claim may have gone stale, or activation may have committed
         # while this worker waited. Past this point activation cannot commit until the call below ends.
         next claim_expired_result(event) if current_time > @claimed_at + MAX_CLAIM_AGE_BEFORE_SEND
         next fenced_result(event) if PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: nil)
+        # A lock reopen that committed while this worker waited marked the event superseded
+        # (Payroll::LockReopen holds the send lock exclusively while it does).
+        if PayrollOutboxEvent.uncached { PayrollOutboxEvent.where(id: event.id).pick(:delivery_status) } == "superseded"
+          next { event_id: event.event_id, status: "superseded" }
+        end
 
         uri = endpoint_uri
         headers = request_headers(event)
-        if guarded
-          record_send_started!(event, lock_connection)
-          # A statement since the ledger commit may have reconnected silently: send only from the backend
+        record_send_started!(event, lock_connection) if guarded
+        if lock_connection
+          # A statement since the checks above may have reconnected silently: send only from the backend
           # that still holds the lock, so the checks above still stand.
           begin
             verify_send_lock!(lock_connection)
           rescue StandardError
-            resolve_send!(event, "not_sent")
+            resolve_send!(event, "not_sent") if guarded
             raise
           end
         end
@@ -179,12 +186,14 @@ module Payroll
     # Holds the shared send lock on one leased database connection from the final fence check until the
     # send has ended (success, error or timeout), and releases it on that same connection. A period that
     # ended before today (Guam) can never be on or after a boundary that activation accepts, so those
-    # sends skip it (and yield nil). The lock is released if the session dies, so it is not the only
+    # sends skip it (and yield nil), unless they carry a finalized batch: those hold it so that
+    # Payroll::LockReopen can be sure none is in flight, without writing the send ledger. The lock is released if the session dies, so it is not the only
     # protection: see SEND_STARTED. The backend that took the lock is remembered, because a reconnect
     # keeps the same connection object but starts a new session that holds no lock.
     def with_send_lock(event)
-      period = event.payroll_calendar_period
-      return yield(nil) unless period && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+      # Read the clock once: the decision holds for this whole send.
+      @post_boundary = post_boundary_possible?(event)
+      return yield(nil) unless @post_boundary || finalized_batch_event?(event)
 
       ActiveRecord::Base.connection_pool.with_connection do |connection|
         begin
@@ -198,6 +207,15 @@ module Payroll
           release_send_lock!(connection)
         end
       end
+    end
+
+    def post_boundary_possible?(event)
+      period = event.payroll_calendar_period
+      period.present? && period.end_date >= current_time.in_time_zone(PayrollCalendarPeriod::BUSINESS_TIME_ZONE).to_date
+    end
+
+    def finalized_batch_event?(event)
+      event.payload.is_a?(Hash) && event.payload.dig("payroll_batch", "id").present?
     end
 
     # Raises SendLockLost unless this connection is still the session that took the send lock and that

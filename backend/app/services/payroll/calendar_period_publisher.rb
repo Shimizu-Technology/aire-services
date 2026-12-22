@@ -337,7 +337,7 @@ module Payroll
         raise ConflictError, "schedule_version must be #{expected_version} or later"
       end
       fence_late_lock_now!(period)
-      @reopen&.call!
+      @reopen&.call!(period_attributes)
 
       reject_overlap!(excluding: period)
       reject_invalid_settlement_routes!(period)

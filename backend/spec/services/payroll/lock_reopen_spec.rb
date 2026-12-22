@@ -353,6 +353,76 @@ RSpec.describe Payroll::LockReopen do
       expect(event.reload.delivery_status).to eq("superseded")
     end
 
+    it "numbers a manually processed batch for reopened dates after the batch it replaced" do
+      first = lock_now!
+      reopen!(first)
+      finalizer = Payroll::BatchFinalizer.allocate
+      finalizer.instance_variable_set(:@start_date, dates.fetch(:start_date))
+      finalizer.instance_variable_set(:@end_date, dates.fetch(:end_date))
+      finalizer.instance_variable_set(:@manual_processing, true)
+      expect(finalizer.send(:reopen_generation)).to eq(1)
+    end
+
+    it "turns the database's reopen guard into a finalization refusal, not a server error" do
+      first = lock_now!
+      reopen!(first)
+      allow_any_instance_of(Payroll::BatchFinalizer).to receive(:reopen_generation).and_return(0)
+      travel_to(new_cutoff + 1.minute) do
+        finalizer = Payroll::BatchFinalizer.new(start_date: dates.fetch(:start_date), end_date: dates.fetch(:end_date),
+          actor: nil, automated_cutoff: true, cutoff_at: new_cutoff.iso8601, calendar_period: period.reload,
+          calendar_authorization: Payroll::ScheduledCutoffFinalizer.const_get(:BATCH_AUTHORIZATION, false))
+        expect { finalizer.call }
+          .to raise_error(Payroll::BatchFinalizer::FinalizationError, /changed while this batch was being finalized/)
+      end
+    end
+
+    it "doesn't flag the replaced batch's superseded event as a stuck delivery" do
+      first = lock_now!
+      reopen!(first)
+      expect(period.payroll_outbox_events.pluck(:delivery_status)).to eq([ "superseded" ])
+      travel_to(1.hour.from_now) do
+        expect(Payroll::PeriodHandoffState.new(period.reload).as_json[:delivery]).to be_nil
+      end
+    end
+
+    it "answers busy, not a server error, when the batch row stays locked" do
+      first = lock_now!
+      allow(PayrollBatch).to receive(:lock).and_raise(ActiveRecord::LockWaitTimeout)
+      expect { reopen!(first) }.to raise_error(Payroll::CalendarPeriodPublisher::BusyError)
+    end
+
+    it "never sends an event a worker claimed before the reopen committed" do
+      first = lock_now!
+      event = period.payroll_outbox_events.sole
+
+      # A worker claimed the event, then the reopen committed, then the worker resumed.
+      client = double("client")
+      expect(client).not_to receive(:call)
+      event.update_columns(next_delivery_attempt_at: 1.minute.ago)
+      dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id, client: client)
+      claimed = dispatcher.send(:claim_event!)
+      expect(claimed).to be_a(PayrollOutboxEvent)
+      reopen!(first)
+      allow(dispatcher).to receive(:claim_event!).and_return(claimed)
+      expect(dispatcher.call).to include(status: "superseded")
+      expect(event.reload.delivery_status).to eq("superseded")
+    end
+
+    it "holds the send lock for a finalized batch of an ended period, without writing the activation ledger" do
+      lock_now!
+      event = period.payroll_outbox_events.sole
+      dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id)
+      expect(dispatcher.send(:post_boundary_possible?, event)).to be(false)
+      held = nil
+      dispatcher.send(:with_send_lock, event) do |connection|
+        held = connection.select_value(<<~SQL.squish)
+          SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'
+            AND mode = 'ShareLock' AND objid = #{Payroll::PeriodOwnershipFence::SEND_LOCK_KEY})
+        SQL
+      end
+      expect(held).to be(true)
+    end
+
     it "keeps later periods waiting until the reopened period locks again, then lets them lock in order" do
       first = lock_now!
       reopen!(first)

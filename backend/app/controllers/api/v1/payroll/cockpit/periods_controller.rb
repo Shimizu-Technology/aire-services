@@ -46,7 +46,7 @@ module Api
               result = if locked_period.manual_lock?
                 ::Payroll::ManualCalendarFinalizer.new(period_id: locked_period.id, actor: payroll_actor, reason: reason).call
               else
-                ::Payroll::ScheduledCutoffFinalizer.new(period_id: locked_period.id, now: Time.current).call
+                ::Payroll::ScheduledCutoffFinalizer.new(period_id: locked_period.id, now: Time.current, force_retry: true).call
               end
               locked_period.reload
               AuditLog.record!(

@@ -117,6 +117,23 @@ class PayrollCalendarPeriod < ApplicationRecord
     "upcoming"
   end
 
+  # The earlier reopened period this one waits for (BatchFinalizer locks
+  # periods in order), or nil. Matches ReopenedPeriodPendingError.
+  def waiting_on_reopen
+    return if status == "finalized"
+
+    reopened = self.class.where(status: %w[scheduled failed]).where("end_date < ?", start_date)
+      .where(id: PayrollBatchSupersession.select(:payroll_calendar_period_id)).order(:start_date).first
+    return unless reopened
+
+    {
+      external_pay_period_id: reopened.external_pay_period_id,
+      start_date: reopened.start_date.iso8601,
+      end_date: reopened.end_date.iso8601,
+      message: "Waiting for the reopened period #{reopened.start_date.iso8601} to #{reopened.end_date.iso8601} to lock again"
+    }
+  end
+
   def as_contract_json(now: Time.current, rollout: UNLOADED_LOCK_ROLLOUT, next_scheduled_cutoff_at: self.class.next_scheduled_cutoff_at(rollout: rollout))
     fields = {
       external_pay_period_id: external_pay_period_id,
@@ -150,6 +167,8 @@ class PayrollCalendarPeriod < ApplicationRecord
     # Batches a lock reopen replaced, oldest first. Kept as evidence only.
     reopens = payroll_batch_supersessions.includes(:payroll_batch).order(:id).to_a
     fields[:lock_reopens] = reopens.map(&:as_contract_json) if reopens.any?
+    waiting = waiting_on_reopen
+    fields[:waiting_on_reopen] = waiting if waiting
     if schema_version == "1.0"
       fields[:cutoff_days_before] = cutoff_days_before
     else

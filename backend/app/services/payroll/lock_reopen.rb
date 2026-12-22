@@ -25,6 +25,11 @@ module Payroll
     # Cornerstone Payroll offers at most this many; the database enforces it too
     # (limit_payroll_batch_supersessions_per_period).
     MAX_REOPENS = 2
+    # Kept as-is by a reopen; matches the database guard's protected columns.
+    PROTECTED_FIELDS = %i[
+      external_pay_period_id start_date end_date pay_date time_zone cutoff_days_before
+      schema_version cutoff_rule cutoff_days previous_regular_pay_date lock_mode cutoff_enforcement_starts_on
+    ].freeze
 
     LOCK_TIMEOUT = "5s"
     REASON = "lock_reopened"
@@ -48,12 +53,10 @@ module Payroll
       @details = attributes.fetch(:cutoff_override)
     end
 
-    def call!
+    def call!(new_attributes = {})
       batch = validate_period!
-      take_batch_lock!
-      # Receipts take this row FOR SHARE first (refuse_superseded_payroll_batch_receipt),
-      # so one committed before this check sees it, and any later one sees the supersession.
-      PayrollBatch.lock.find(batch.id)
+      reject_protected_changes!(new_attributes)
+      take_batch_lock!(batch)
       reject_claims!(batch)
       @supersession = PayrollBatchSupersession.create!(
         payroll_batch: batch,
@@ -68,6 +71,7 @@ module Payroll
         superseded_at: @now
       )
       reopen_settlement_cases!(batch)
+      take_send_lock!
       supersede_undelivered_events!(batch)
       record_audit!(batch)
       @supersession
@@ -109,11 +113,40 @@ module Payroll
         end
     end
 
-    def take_batch_lock!
+    # A reopen keeps the period's identity and dates; only the lock time moves.
+    # The database refuses anything else (protect_payroll_calendar_period_after_cutoff),
+    # so refuse it here as a recorded 409 instead of a server error.
+    def reject_protected_changes!(new_attributes)
+      changed = PROTECTED_FIELDS.select do |field|
+        next false unless new_attributes.key?(field)
+
+        cast = PayrollCalendarPeriod.type_for_attribute(field.to_s).cast(new_attributes[field])
+        cast != @period.public_send(field)
+      end
+      return if changed.empty?
+
+      raise ConflictError, "A reopen can only move the lock time. Change #{changed.map { |field| field.to_s.humanize(capitalize: false) }.to_sentence} separately."
+    end
+
+    # A send of this batch's event that already passed its last check holds the
+    # shared send lock until its HTTP call ends (OutboxDispatcher#with_send_lock).
+    # Taking it exclusively means no such send is in flight; one that starts
+    # after this commits re-reads the event and sees it superseded.
+    def take_send_lock!
+      return if PeriodOwnershipFence.try_exclusive_send_lock!
+
+      raise BusyError, "A payroll batch is being sent to Cornerstone Payroll right now. Retry this publication."
+    end
+
+    # Both waits share the 5-second bound and answer busy (503), never a 500.
+    def take_batch_lock!(batch)
       connection = ActiveRecord::Base.connection
       previous_timeout = connection.select_value("SHOW lock_timeout")
       connection.execute("SET LOCAL lock_timeout = '#{LOCK_TIMEOUT}'")
       connection.execute("SELECT pg_advisory_xact_lock(#{BatchFinalizer::ADVISORY_LOCK_KEY})")
+      # Receipts and new settlement cases take this row FOR SHARE first, so one
+      # committed before this check sees it, and any later one sees the supersession.
+      PayrollBatch.lock.find(batch.id)
       connection.execute("SET LOCAL lock_timeout = #{connection.quote(previous_timeout)}")
     rescue ActiveRecord::LockWaitTimeout, ActiveRecord::Deadlocked
       raise BusyError, "Payroll finalization is busy. Retry this publication."
