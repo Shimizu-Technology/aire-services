@@ -19,13 +19,22 @@ class PayrollBatch < ApplicationRecord
            dependent: :restrict_with_error,
            inverse_of: :included_payroll_batch
   has_one :payroll_calendar_period, dependent: :restrict_with_error
+  # Set once a lock reopen replaced this batch (see Payroll::LockReopen).
+  has_one :payroll_batch_supersession, dependent: :restrict_with_error, inverse_of: :payroll_batch
 
   validates :public_id, :start_date, :end_date, :cutoff_at, :finalized_at, :checksum, presence: true
   validates :public_id, uniqueness: true
   validates :schema_version, inclusion: { in: [ SCHEMA_VERSION ] }
   validate :end_date_on_or_after_start_date
 
-  scope :regular, -> { where("COALESCE(payload->>'purpose', 'regular') = 'regular'") }
+  # Batches a lock reopen has not replaced. A superseded batch is kept as
+  # evidence only: it no longer covers its dates or represents any hours.
+  scope :live, -> { where.not(id: PayrollBatchSupersession.select(:payroll_batch_id)) }
+  scope :regular, -> { live.where("COALESCE(payload->>'purpose', 'regular') = 'regular'") }
+
+  def superseded?
+    payroll_batch_supersession.present?
+  end
 
   def late_hours_canceled?
     PayrollLateHoursRetirement.exists?(payroll_batch_id: id, status: "canceled")

@@ -8,10 +8,11 @@ module Payroll
     QUEUE_REASONS = (PayrollBatchExclusion::CARRYOVER_REASONS + %w[denied_approval denied_overtime]).freeze
 
     def call
-      carryover_entry_ids = PayrollBatchExclusion
+      # A batch a lock reopen replaced holds nothing back any more.
+      carryover_entry_ids = PayrollBatchExclusion.live
         .where(reason: QUEUE_REASONS)
         .select(:source_time_entry_id)
-      latest_exclusion_ids = PayrollBatchExclusion
+      latest_exclusion_ids = PayrollBatchExclusion.live
         .where(source_time_entry_id: carryover_entry_ids)
         .select("DISTINCT ON (source_time_entry_id) id")
         .order(:source_time_entry_id, id: :desc)

@@ -46,7 +46,8 @@ module Payroll
           target_external_pay_period_id: target_period&.external_pay_period_id || target_external_pay_period_id.presence,
           assigned_to_user_id: assignee&.id,
           action_due_on: attributes.fetch(:action_due_on).iso8601,
-          reason: reason
+          reason: reason,
+          routing_source: Payroll::SettlementCaseCoordinator::MANUAL_ROUTING
         }.compact
       )
       event = settlement_case.payroll_settlement_case_events.reorder(:id).last

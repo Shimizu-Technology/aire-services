@@ -130,6 +130,23 @@ $$;
 
 
 --
+-- Name: limit_payroll_batch_supersessions_per_period(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.limit_payroll_batch_supersessions_per_period() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  PERFORM 1 FROM payroll_calendar_periods WHERE id = NEW.payroll_calendar_period_id FOR UPDATE;
+  IF (SELECT count(*) FROM payroll_batch_supersessions s WHERE s.payroll_calendar_period_id = NEW.payroll_calendar_period_id) >= 2 THEN
+    RAISE EXCEPTION 'payroll calendar period % was already reopened twice', NEW.payroll_calendar_period_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: protect_audit_logs_from_mutation(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -202,7 +219,44 @@ BEGIN
     RAISE EXCEPTION 'payroll calendar periods cannot be deleted';
   END IF;
 
+  -- A superseded batch never becomes a period's batch again.
+  IF NEW.payroll_batch_id IS NOT NULL
+     AND NEW.payroll_batch_id IS DISTINCT FROM OLD.payroll_batch_id
+     AND EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.payroll_batch_id) THEN
+    RAISE EXCEPTION 'a superseded payroll batch cannot be attached to a period';
+  END IF;
+
   IF OLD.status = 'finalized' THEN
+    -- The only way out of finalized: an audited lock reopen that
+    -- supersedes this period's batch in the same transaction, keeps the
+    -- period's identity and dates, and sets a later, future cutoff.
+    IF NEW.status = 'scheduled'
+       AND NEW.payroll_batch_id IS NULL
+       AND NEW.finalized_at IS NULL
+       AND OLD.payroll_batch_id IS NOT NULL
+       AND NEW.schedule_version > OLD.schedule_version
+       AND NEW.cutoff_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+       AND NEW.external_pay_period_id IS NOT DISTINCT FROM OLD.external_pay_period_id
+           AND NEW.start_date IS NOT DISTINCT FROM OLD.start_date
+           AND NEW.end_date IS NOT DISTINCT FROM OLD.end_date
+           AND NEW.pay_date IS NOT DISTINCT FROM OLD.pay_date
+           AND NEW.time_zone IS NOT DISTINCT FROM OLD.time_zone
+           AND NEW.cutoff_days_before IS NOT DISTINCT FROM OLD.cutoff_days_before
+           AND NEW.schema_version IS NOT DISTINCT FROM OLD.schema_version
+           AND NEW.cutoff_rule IS NOT DISTINCT FROM OLD.cutoff_rule
+           AND NEW.cutoff_days IS NOT DISTINCT FROM OLD.cutoff_days
+           AND NEW.previous_regular_pay_date IS NOT DISTINCT FROM OLD.previous_regular_pay_date
+           AND NEW.lock_mode IS NOT DISTINCT FROM OLD.lock_mode
+           AND NEW.cutoff_enforcement_starts_on IS NOT DISTINCT FROM OLD.cutoff_enforcement_starts_on
+       AND EXISTS (
+         SELECT 1 FROM payroll_batch_supersessions s
+         WHERE s.payroll_batch_id = OLD.payroll_batch_id
+           AND s.payroll_calendar_period_id = OLD.id
+           AND s.publication_id = NEW.publication_id
+           AND s.new_cutoff_at = NEW.cutoff_at
+       ) THEN
+      RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'finalized payroll calendar periods are immutable';
   END IF;
 
@@ -381,6 +435,40 @@ $$;
 
 
 --
+-- Name: refuse_superseded_payroll_batch_receipt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.refuse_superseded_payroll_batch_receipt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  PERFORM 1 FROM payroll_batches WHERE id = NEW.payroll_batch_id FOR SHARE;
+  IF EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.payroll_batch_id) THEN
+    RAISE EXCEPTION 'payroll batch % was superseded by a lock reopen', NEW.payroll_batch_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: refuse_superseded_settlement_case_origin(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.refuse_superseded_settlement_case_origin() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  PERFORM 1 FROM payroll_batches WHERE id = NEW.origin_payroll_batch_id FOR SHARE;
+  IF EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.origin_payroll_batch_id) THEN
+    RAISE EXCEPTION 'payroll batch % was superseded by a lock reopen', NEW.origin_payroll_batch_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: require_audited_manual_calendar_lock(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -405,6 +493,27 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'manual calendar finalization requires an explicit audited manual lock with a persisted actor and reason';
     END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: require_payroll_batch_reopen_generation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.require_payroll_batch_reopen_generation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF COALESCE(NEW.payload->>'purpose', 'regular') = 'regular' AND NEW.reopen_generation <> (
+    SELECT count(*) FROM payroll_batches b
+    JOIN payroll_batch_supersessions s ON s.payroll_batch_id = b.id
+    WHERE b.start_date = NEW.start_date AND b.end_date = NEW.end_date
+      AND COALESCE(b.payload->>'purpose', 'regular') = 'regular'
+  ) THEN
+    RAISE EXCEPTION 'a regular payroll batch must follow every superseded batch for its dates';
   END IF;
   RETURN NEW;
 END;
@@ -707,9 +816,9 @@ CREATE TABLE public.pay_document_deliveries (
     updated_at timestamp(6) without time zone NOT NULL,
     former_staff_access boolean DEFAULT false NOT NULL,
     CONSTRAINT pay_document_deliveries_download_cap CHECK ((max_downloads_per_document > 0)),
-    CONSTRAINT pay_document_deliveries_email_status CHECK (((email_status)::text = ANY ((ARRAY['pending'::character varying, 'sent'::character varying, 'captured'::character varying, 'failed'::character varying])::text[]))),
-    CONSTRAINT pay_document_deliveries_origin CHECK (((origin)::text = ANY ((ARRAY['sender'::character varying, 'self'::character varying])::text[]))),
-    CONSTRAINT pay_document_deliveries_recipient_kind CHECK (((recipient_kind)::text = ANY ((ARRAY['on_file'::character varying, 'typed'::character varying])::text[])))
+    CONSTRAINT pay_document_deliveries_email_status CHECK (((email_status)::text = ANY (ARRAY[('pending'::character varying)::text, ('sent'::character varying)::text, ('captured'::character varying)::text, ('failed'::character varying)::text]))),
+    CONSTRAINT pay_document_deliveries_origin CHECK (((origin)::text = ANY (ARRAY[('sender'::character varying)::text, ('self'::character varying)::text]))),
+    CONSTRAINT pay_document_deliveries_recipient_kind CHECK (((recipient_kind)::text = ANY (ARRAY[('on_file'::character varying)::text, ('typed'::character varying)::text])))
 );
 
 
@@ -828,10 +937,10 @@ CREATE TABLE public.pay_document_requests (
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
     CONSTRAINT pay_document_requests_kind CHECK (((document_kind)::text = 'pay_statement'::text)),
-    CONSTRAINT pay_document_requests_recipient_kind CHECK (((recipient_kind)::text = ANY ((ARRAY['on_file'::character varying, 'typed'::character varying])::text[]))),
-    CONSTRAINT pay_document_requests_scope CHECK (((scope)::text = ANY ((ARRAY['latest'::character varying, 'pay_date'::character varying, 'year'::character varying])::text[]))),
-    CONSTRAINT pay_document_requests_source CHECK (((source)::text = ANY ((ARRAY['kiosk'::character varying, 'web'::character varying])::text[]))),
-    CONSTRAINT pay_document_requests_status CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'fulfilled'::character varying, 'dismissed'::character varying])::text[]))),
+    CONSTRAINT pay_document_requests_recipient_kind CHECK (((recipient_kind)::text = ANY (ARRAY[('on_file'::character varying)::text, ('typed'::character varying)::text]))),
+    CONSTRAINT pay_document_requests_scope CHECK (((scope)::text = ANY (ARRAY[('latest'::character varying)::text, ('pay_date'::character varying)::text, ('year'::character varying)::text]))),
+    CONSTRAINT pay_document_requests_source CHECK (((source)::text = ANY (ARRAY[('kiosk'::character varying)::text, ('web'::character varying)::text]))),
+    CONSTRAINT pay_document_requests_status CHECK (((status)::text = ANY (ARRAY[('open'::character varying)::text, ('fulfilled'::character varying)::text, ('dismissed'::character varying)::text]))),
     CONSTRAINT pay_document_requests_typed_email CHECK ((((recipient_kind)::text = 'typed'::text) = (recipient_email IS NOT NULL)))
 );
 
@@ -1052,6 +1161,48 @@ ALTER SEQUENCE public.payroll_batch_processing_events_id_seq OWNED BY public.pay
 
 
 --
+-- Name: payroll_batch_supersessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payroll_batch_supersessions (
+    id bigint NOT NULL,
+    payroll_batch_id bigint NOT NULL,
+    payroll_calendar_period_id bigint NOT NULL,
+    reopen_id uuid NOT NULL,
+    publication_id uuid NOT NULL,
+    schedule_version integer NOT NULL,
+    reason text NOT NULL,
+    set_by jsonb NOT NULL,
+    previous_cutoff_at timestamp(6) without time zone NOT NULL,
+    new_cutoff_at timestamp(6) without time zone NOT NULL,
+    superseded_at timestamp(6) without time zone NOT NULL,
+    created_at timestamp(6) without time zone NOT NULL,
+    CONSTRAINT check_payroll_batch_supersession_actor CHECK (((jsonb_typeof(set_by) = 'object'::text) AND (length(btrim(COALESCE((set_by ->> 'name'::text), ''::text))) > 0))),
+    CONSTRAINT check_payroll_batch_supersession_cutoff CHECK ((new_cutoff_at > previous_cutoff_at)),
+    CONSTRAINT check_payroll_batch_supersession_reason CHECK (((length(btrim(reason)) > 0) AND (length(reason) <= 500)))
+);
+
+
+--
+-- Name: payroll_batch_supersessions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.payroll_batch_supersessions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: payroll_batch_supersessions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.payroll_batch_supersessions_id_seq OWNED BY public.payroll_batch_supersessions.id;
+
+
+--
 -- Name: payroll_batches; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1071,6 +1222,7 @@ CREATE TABLE public.payroll_batches (
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
     allocation_contract_version character varying,
+    reopen_generation integer DEFAULT 0 NOT NULL,
     CONSTRAINT check_payroll_batches_date_order CHECK ((end_date >= start_date))
 );
 
@@ -1167,7 +1319,7 @@ CREATE TABLE public.payroll_calendar_periods (
     cutoff_source character varying DEFAULT 'policy'::character varying NOT NULL,
     policy_cutoff_at timestamp(6) without time zone,
     cutoff_override jsonb,
-    CONSTRAINT check_payroll_calendar_period_cutoff_date CHECK ((((schema_version)::text = ANY ((ARRAY['1.0'::character varying, '2.0'::character varying])::text[])) AND ((cutoff_rule)::text = ANY ((ARRAY['before_pay_date'::character varying, 'after_previous_regular_payday'::character varying])::text[])) AND ((cutoff_days >= 0) AND (cutoff_days <= 31)) AND ((((schema_version)::text = '1.0'::text) AND ((cutoff_rule)::text = 'before_pay_date'::text) AND (cutoff_days = 7) AND (previous_regular_pay_date IS NULL) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (pay_date - 7))) OR (((schema_version)::text = '2.0'::text) AND ((((cutoff_rule)::text = 'before_pay_date'::text) AND (previous_regular_pay_date IS NULL) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (pay_date - cutoff_days))) OR (((cutoff_rule)::text = 'after_previous_regular_payday'::text) AND (previous_regular_pay_date IS NOT NULL) AND (previous_regular_pay_date < pay_date) AND ((previous_regular_pay_date + cutoff_days) < pay_date) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (previous_regular_pay_date + cutoff_days)))))))),
+    CONSTRAINT check_payroll_calendar_period_cutoff_date CHECK ((((schema_version)::text = ANY (ARRAY[('1.0'::character varying)::text, ('2.0'::character varying)::text])) AND ((cutoff_rule)::text = ANY (ARRAY[('before_pay_date'::character varying)::text, ('after_previous_regular_payday'::character varying)::text])) AND ((cutoff_days >= 0) AND (cutoff_days <= 31)) AND ((((schema_version)::text = '1.0'::text) AND ((cutoff_rule)::text = 'before_pay_date'::text) AND (cutoff_days = 7) AND (previous_regular_pay_date IS NULL) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (pay_date - 7))) OR (((schema_version)::text = '2.0'::text) AND ((((cutoff_rule)::text = 'before_pay_date'::text) AND (previous_regular_pay_date IS NULL) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (pay_date - cutoff_days))) OR (((cutoff_rule)::text = 'after_previous_regular_payday'::text) AND (previous_regular_pay_date IS NOT NULL) AND (previous_regular_pay_date < pay_date) AND ((previous_regular_pay_date + cutoff_days) < pay_date) AND ((((COALESCE(policy_cutoff_at, cutoff_at) AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date = (previous_regular_pay_date + cutoff_days)))))))),
     CONSTRAINT check_payroll_calendar_period_cutoff_days CHECK ((cutoff_days_before = 7)),
     CONSTRAINT check_payroll_calendar_period_cutoff_override CHECK (((((cutoff_source)::text = 'policy'::text) AND (policy_cutoff_at IS NULL) AND (cutoff_override IS NULL)) OR (((cutoff_source)::text = 'override'::text) AND (policy_cutoff_at IS NOT NULL) AND (cutoff_override IS NOT NULL) AND (jsonb_typeof(cutoff_override) = 'object'::text) AND (length(btrim(COALESCE((cutoff_override ->> 'reason'::text), ''::text))) > 0) AND ((lock_mode)::text = 'scheduled'::text) AND ((((cutoff_at AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date > end_date) AND ((((cutoff_at AT TIME ZONE 'UTC'::text) AT TIME ZONE 'Pacific/Guam'::text))::date <= (pay_date - 2))))),
     CONSTRAINT check_payroll_calendar_period_date_order CHECK ((end_date >= start_date)),
@@ -1217,7 +1369,7 @@ CREATE TABLE public.payroll_cutoff_acknowledgements (
     stage character varying NOT NULL,
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
-    CONSTRAINT payroll_cutoff_ack_stage CHECK (((stage)::text = ANY ((ARRAY['24h'::character varying, '4h'::character varying])::text[])))
+    CONSTRAINT payroll_cutoff_ack_stage CHECK (((stage)::text = ANY (ARRAY[('24h'::character varying)::text, ('4h'::character varying)::text])))
 );
 
 
@@ -1631,7 +1783,7 @@ CREATE TABLE public.payroll_outbox_events (
     created_at timestamp(6) without time zone NOT NULL,
     updated_at timestamp(6) without time zone NOT NULL,
     CONSTRAINT check_payroll_outbox_delivery_attempts CHECK ((delivery_attempts >= 0)),
-    CONSTRAINT check_payroll_outbox_delivery_status CHECK (((delivery_status)::text = ANY (ARRAY[('pending'::character varying)::text, ('failed'::character varying)::text, ('delivered'::character varying)::text])))
+    CONSTRAINT check_payroll_outbox_delivery_status CHECK (((delivery_status)::text = ANY ((ARRAY['pending'::character varying, 'failed'::character varying, 'delivered'::character varying, 'superseded'::character varying])::text[])))
 );
 
 
@@ -1766,14 +1918,14 @@ CREATE TABLE public.payroll_period_ownership_fence_events (
     reason text NOT NULL,
     created_at timestamp(6) without time zone NOT NULL,
     CONSTRAINT payroll_pofe_checksum_check CHECK (((proof_checksum IS NULL) OR ((proof_checksum)::text ~ '^[0-9a-f]{64}$'::text))),
-    CONSTRAINT payroll_pofe_from_state_check CHECK (((from_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
+    CONSTRAINT payroll_pofe_from_state_check CHECK (((from_state)::text = ANY (ARRAY[('unconfigured'::character varying)::text, ('legacy_open'::character varying)::text, ('fenced'::character varying)::text]))),
     CONSTRAINT payroll_pofe_generation_check CHECK ((activation_generation >= 0)),
-    CONSTRAINT payroll_pofe_outcome_check CHECK (((outcome)::text = ANY ((ARRAY['applied'::character varying, 'refused'::character varying])::text[]))),
+    CONSTRAINT payroll_pofe_outcome_check CHECK (((outcome)::text = ANY (ARRAY[('applied'::character varying)::text, ('refused'::character varying)::text]))),
     CONSTRAINT payroll_pofe_reason_check CHECK (((char_length(btrim(reason)) >= 1) AND (char_length(btrim(reason)) <= 500))),
     CONSTRAINT payroll_pofe_refusal_check CHECK (((((outcome)::text = 'refused'::text) AND (refusal_code IS NOT NULL) AND ((refusal_code)::text ~ '^[a-z][a-z0-9_]*$'::text)) OR (((outcome)::text = 'applied'::text) AND (refusal_code IS NULL)))),
     CONSTRAINT payroll_pofe_request_check CHECK (((request_id)::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)),
-    CONSTRAINT payroll_pofe_to_state_check CHECK (((to_state)::text = ANY ((ARRAY['unconfigured'::character varying, 'legacy_open'::character varying, 'fenced'::character varying])::text[]))),
-    CONSTRAINT payroll_pofe_type_check CHECK (((event_type)::text = ANY ((ARRAY['activation_applied'::character varying, 'activation_refused'::character varying, 'release_applied'::character varying, 'release_refused'::character varying, 'stale_generation_rejected'::character varying])::text[])))
+    CONSTRAINT payroll_pofe_to_state_check CHECK (((to_state)::text = ANY (ARRAY[('unconfigured'::character varying)::text, ('legacy_open'::character varying)::text, ('fenced'::character varying)::text]))),
+    CONSTRAINT payroll_pofe_type_check CHECK (((event_type)::text = ANY (ARRAY[('activation_applied'::character varying)::text, ('activation_refused'::character varying)::text, ('release_applied'::character varying)::text, ('release_refused'::character varying)::text, ('stale_generation_rejected'::character varying)::text])))
 );
 
 
@@ -1828,7 +1980,7 @@ CREATE TABLE public.payroll_period_ownership_fences (
     CONSTRAINT payroll_pof_released_proof_check CHECK ((((state)::text <> 'legacy_open'::text) OR ((released_at IS NOT NULL) AND (release_checksum IS NOT NULL)))),
     CONSTRAINT payroll_pof_singleton_check CHECK ((id = 1)),
     CONSTRAINT payroll_pof_source_key_check CHECK (((source_key)::text = 'aire_services'::text)),
-    CONSTRAINT payroll_pof_state_check CHECK (((state)::text = ANY ((ARRAY['legacy_open'::character varying, 'fenced'::character varying])::text[])))
+    CONSTRAINT payroll_pof_state_check CHECK (((state)::text = ANY (ARRAY[('legacy_open'::character varying)::text, ('fenced'::character varying)::text])))
 );
 
 
@@ -2918,7 +3070,7 @@ CREATE TABLE public.users (
     CONSTRAINT check_public_team_photo_position_y_range CHECK (((public_team_photo_position_y >= 0) AND (public_team_photo_position_y <= 100))),
     CONSTRAINT check_users_kiosk_matches_time_tracking CHECK ((kiosk_enabled = time_tracking_enabled)),
     CONSTRAINT check_users_profile_source CHECK (((profile_source)::text = ANY (ARRAY[('clerk'::character varying)::text, ('local'::character varying)::text]))),
-    CONSTRAINT check_valid_role CHECK (((role)::text = ANY ((ARRAY['owner'::character varying, 'admin'::character varying, 'manager'::character varying, 'employee'::character varying])::text[])))
+    CONSTRAINT check_valid_role CHECK (((role)::text = ANY (ARRAY[('owner'::character varying)::text, ('admin'::character varying)::text, ('manager'::character varying)::text, ('employee'::character varying)::text])))
 );
 
 
@@ -3051,6 +3203,13 @@ ALTER TABLE ONLY public.payroll_batch_exclusions ALTER COLUMN id SET DEFAULT nex
 --
 
 ALTER TABLE ONLY public.payroll_batch_processing_events ALTER COLUMN id SET DEFAULT nextval('public.payroll_batch_processing_events_id_seq'::regclass);
+
+
+--
+-- Name: payroll_batch_supersessions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions ALTER COLUMN id SET DEFAULT nextval('public.payroll_batch_supersessions_id_seq'::regclass);
 
 
 --
@@ -3512,6 +3671,14 @@ ALTER TABLE ONLY public.payroll_batch_processing_events
 
 
 --
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT payroll_batch_supersessions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: payroll_batches payroll_batches_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3928,6 +4095,13 @@ CREATE INDEX idx_manual_allocation_revisions_recording ON public.payroll_manual_
 --
 
 CREATE INDEX idx_on_export_type_start_date_end_date_1234e92c05 ON public.report_exports USING btree (export_type, start_date, end_date);
+
+
+--
+-- Name: idx_on_payroll_calendar_period_id_cd4132c85f; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_on_payroll_calendar_period_id_cd4132c85f ON public.payroll_batch_supersessions USING btree (payroll_calendar_period_id);
 
 
 --
@@ -4659,10 +4833,38 @@ CREATE INDEX index_payroll_batch_processing_events_on_payroll_batch_id ON public
 
 
 --
+-- Name: index_payroll_batch_supersessions_on_payroll_batch_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_payroll_batch_id ON public.payroll_batch_supersessions USING btree (payroll_batch_id);
+
+
+--
+-- Name: index_payroll_batch_supersessions_on_publication_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_publication_id ON public.payroll_batch_supersessions USING btree (publication_id);
+
+
+--
+-- Name: index_payroll_batch_supersessions_on_reopen_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batch_supersessions_on_reopen_id ON public.payroll_batch_supersessions USING btree (reopen_id);
+
+
+--
 -- Name: index_payroll_batches_on_cutoff_at; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX index_payroll_batches_on_cutoff_at ON public.payroll_batches USING btree (cutoff_at);
+
+
+--
+-- Name: index_payroll_batches_on_dates_and_reopen_generation; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX index_payroll_batches_on_dates_and_reopen_generation ON public.payroll_batches USING btree (start_date, end_date, reopen_generation) WHERE (COALESCE((payload ->> 'purpose'::text), 'regular'::text) = 'regular'::text);
 
 
 --
@@ -4677,13 +4879,6 @@ CREATE INDEX index_payroll_batches_on_finalized_by_id ON public.payroll_batches 
 --
 
 CREATE UNIQUE INDEX index_payroll_batches_on_public_id ON public.payroll_batches USING btree (public_id);
-
-
---
--- Name: index_payroll_batches_on_start_date_and_end_date; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX index_payroll_batches_on_start_date_and_end_date ON public.payroll_batches USING btree (start_date, end_date) WHERE (COALESCE((payload ->> 'purpose'::text), 'regular'::text) = 'regular'::text);
 
 
 --
@@ -5562,10 +5757,45 @@ CREATE TRIGGER payroll_batch_processing_events_append_only BEFORE DELETE OR UPDA
 
 
 --
+-- Name: payroll_batch_processing_events payroll_batch_processing_events_live_batch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_processing_events_live_batch BEFORE INSERT ON public.payroll_batch_processing_events FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_payroll_batch_receipt();
+
+
+--
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_supersessions_append_only BEFORE DELETE OR UPDATE ON public.payroll_batch_supersessions FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_limit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_supersessions_limit BEFORE INSERT ON public.payroll_batch_supersessions FOR EACH ROW EXECUTE FUNCTION public.limit_payroll_batch_supersessions_per_period();
+
+
+--
+-- Name: payroll_batch_supersessions payroll_batch_supersessions_prevent_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batch_supersessions_prevent_truncate BEFORE TRUNCATE ON public.payroll_batch_supersessions FOR EACH STATEMENT EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
 -- Name: payroll_batches payroll_batches_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER payroll_batches_append_only BEFORE DELETE OR UPDATE ON public.payroll_batches FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_batches payroll_batches_reopen_generation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_batches_reopen_generation BEFORE INSERT ON public.payroll_batches FOR EACH ROW EXECUTE FUNCTION public.require_payroll_batch_reopen_generation();
 
 
 --
@@ -5601,6 +5831,13 @@ CREATE TRIGGER payroll_calendar_periods_cutoff_guard BEFORE DELETE OR UPDATE ON 
 --
 
 CREATE TRIGGER payroll_entry_processing_events_append_only BEFORE DELETE OR UPDATE ON public.payroll_entry_processing_events FOR EACH ROW EXECUTE FUNCTION public.protect_finalized_payroll_records();
+
+
+--
+-- Name: payroll_entry_processing_events payroll_entry_processing_events_live_batch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_entry_processing_events_live_batch BEFORE INSERT ON public.payroll_entry_processing_events FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_payroll_batch_receipt();
 
 
 --
@@ -5779,6 +6016,13 @@ CREATE TRIGGER payroll_settlement_case_events_prevent_truncate BEFORE TRUNCATE O
 
 
 --
+-- Name: payroll_settlement_cases payroll_settlement_cases_live_origin; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER payroll_settlement_cases_live_origin BEFORE INSERT ON public.payroll_settlement_cases FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_settlement_case_origin();
+
+
+--
 -- Name: payroll_time_entry_revisions payroll_time_entry_revisions_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -5852,6 +6096,14 @@ ALTER TABLE ONLY public.payroll_payment_attestations
 
 ALTER TABLE ONLY public.payroll_obligation_corrections
     ADD CONSTRAINT fk_rails_1080e33d60 FOREIGN KEY (payroll_batch_entry_id) REFERENCES public.payroll_batch_entries(id);
+
+
+--
+-- Name: payroll_batch_supersessions fk_rails_1a492784a9; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT fk_rails_1a492784a9 FOREIGN KEY (payroll_batch_id) REFERENCES public.payroll_batches(id);
 
 
 --
@@ -6447,6 +6699,14 @@ ALTER TABLE ONLY public.payroll_payment_attestation_events
 
 
 --
+-- Name: payroll_batch_supersessions fk_rails_f1c1110ab2; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payroll_batch_supersessions
+    ADD CONSTRAINT fk_rails_f1c1110ab2 FOREIGN KEY (payroll_calendar_period_id) REFERENCES public.payroll_calendar_periods(id);
+
+
+--
 -- Name: payroll_entry_processing_events fk_rails_f227b6eccc; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6493,6 +6753,7 @@ ALTER TABLE ONLY public.payroll_period_ownership_fence_events
 SET search_path TO "$user", public;
 
 INSERT INTO "schema_migrations" (version) VALUES
+('20261222100000'),
 ('20261208100000'),
 ('20261115050100'),
 ('20261115040000'),

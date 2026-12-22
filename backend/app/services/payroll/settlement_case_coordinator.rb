@@ -4,6 +4,10 @@ module Payroll
   class SettlementCaseCoordinator
     AUTO_ROUTE_REASONS = (PayrollBatchExclusion::CARRYOVER_REASONS + %w[changed_after_cutoff deleted_after_cutoff]).freeze
     DEFAULT_RECONCILIATION_LOOKBACK_DAYS = 62
+    # Recorded on every routing event, so a reopen can tell AIRE's own routing
+    # from a person's decision without trusting the reason text.
+    AUTOMATIC_ROUTING = "automatic"
+    MANUAL_ROUTING = "manual"
 
     class << self
       def prepare_for_period!(period)
@@ -22,15 +26,33 @@ module Payroll
         end
         reconciliation_scope.includes(:payroll_batch).find_each do |period|
           begin
-            record_missing_exclusion_cases!(period)
-            record_post_cutoff_deletions!(period)
-            record_post_cutoff_entries!(period)
-            # A genuinely uncovered reservation still fails closed, but must
-            # not skip other reconciliation work for this frozen calendar.
-            ManualReservationRelease.record_for_period!(period: period, batch: period.payroll_batch)
-            PayrollSettlementReconciliation.create_or_find_by!(payroll_calendar_period: period) do |marker|
-              marker.reconciled_at = Time.current
+            release_error = nil
+            PayrollCalendarPeriod.transaction(requires_new: true) do
+              # Payroll::LockReopen needs this lock too, so a reopen either
+              # finished before this check (and the period is skipped) or waits
+              # until this period's reconciliation commits.
+              ActiveRecord::Base.connection.execute("SELECT pg_advisory_xact_lock(#{BatchFinalizer::ADVISORY_LOCK_KEY})")
+              next unless still_finalized?(period)
+
+              record_missing_exclusion_cases!(period)
+              record_post_cutoff_deletions!(period)
+              record_post_cutoff_entries!(period)
+              # A genuinely uncovered reservation still fails closed, but must
+              # not skip other reconciliation work for this frozen calendar.
+              # Its own savepoint keeps the cases recorded above when it fails.
+              begin
+                PayrollCalendarPeriod.transaction(requires_new: true) do
+                  ManualReservationRelease.record_for_period!(period: period, batch: period.payroll_batch)
+                end
+              rescue StandardError => e
+                release_error = e
+                next
+              end
+              PayrollSettlementReconciliation.create_or_find_by!(payroll_calendar_period: period) do |marker|
+                marker.reconciled_at = Time.current
+              end
             end
+            raise release_error if release_error
           rescue StandardError => e
             report_reconciliation_failure(period, e)
           end
@@ -60,7 +82,7 @@ module Payroll
               resolved_at: Time.current,
               event_type: "superseded",
               actor: actor,
-              metadata: { payroll_batch_id: batch.public_id, reason: "held_again_at_target_cutoff" }
+              metadata: { payroll_batch_id: batch.public_id, reason: "held_again_at_target_cutoff", routing_source: AUTOMATIC_ROUTING }
             )
           else
             transition!(
@@ -72,7 +94,7 @@ module Payroll
               action_due_on: period.pay_date,
               event_type: "rerouted",
               actor: actor,
-              metadata: { payroll_batch_id: batch.public_id, reason: "no_settlement_delta_at_target_cutoff" }
+              metadata: { payroll_batch_id: batch.public_id, reason: "no_settlement_delta_at_target_cutoff", routing_source: AUTOMATIC_ROUTING }
             )
           end
         end
@@ -117,7 +139,7 @@ module Payroll
               source_user_uuid: entry.user&.payroll_integration_uuid, reason: "pending_payment_attestation",
               work_date: attestation.work_date, held_hours: entry.hours.to_d, source_snapshot: snapshot_for(entry), actor: actor
             )
-            if held_case.status == "open" && held_case.origin_reason == "pending_payment_attestation"
+            if held_case&.status == "open" && held_case.origin_reason == "pending_payment_attestation"
               supersede_attestation_case!(held_case, attestation, actor)
             end
           end
@@ -249,7 +271,8 @@ module Payroll
           metadata: {
             destination_kind: "regular",
             target_external_pay_period_id: period.external_pay_period_id,
-            reason: reason
+            reason: reason,
+            routing_source: AUTOMATIC_ROUTING
           }
         )
       end
@@ -369,6 +392,8 @@ module Payroll
           source_snapshot: snapshot,
           actor: actor
         )
+        return nil unless settlement_case
+
         attestation = PayrollPaymentAttestation.blocking_at(period.snapshot_cutoff_at).order(id: :desc).find_by(time_entry_id: exclusion.source_time_entry_id)
         if attestation&.status == "pending_evidence"
           supersede_attestation_case!(settlement_case, attestation, actor)
@@ -392,6 +417,11 @@ module Payroll
                        held_hours:, source_snapshot:, actor:, exclusion: nil, supersedes_case: nil)
         settlement_case = nil
         PayrollSettlementCase.transaction(requires_new: true) do
+          # Reconciliation and the capture job read the period before this point. Payroll::LockReopen
+          # holds this batch row FOR UPDATE while it closes the batch's cases, so this waits for a reopen
+          # in progress and then skips a batch it replaced.
+          next unless live_origin_batch?(origin_batch)
+
           settlement_case = PayrollSettlementCase.create!(
             source_time_entry_id: source_time_entry_id,
             source_time_entry_version: source_time_entry_version,
@@ -438,6 +468,19 @@ module Payroll
 
         scope = exclusion ? scope.where(origin_payroll_batch_exclusion: exclusion) : scope.where(source_time_entry_version: source_time_entry_version)
         scope.take!
+      end
+
+      def still_finalized?(period)
+        current = PayrollCalendarPeriod.where(id: period.id).pick(:status, :payroll_batch_id)
+        current == [ "finalized", period.payroll_batch_id ] &&
+          !PayrollBatchSupersession.exists?(payroll_batch_id: period.payroll_batch_id)
+      end
+
+      # The FOR SHARE read only waits for a reopen that holds the batch row;
+      # liveness is the supersession row (the foreign key keeps the batch).
+      def live_origin_batch?(batch)
+        PayrollBatch.lock("FOR SHARE").where(id: batch.id).pick(:id)
+        !PayrollBatchSupersession.exists?(payroll_batch_id: batch.id)
       end
 
       def reconciliation_scope
@@ -500,7 +543,7 @@ module Payroll
             .pluck(:id)
         end
         represented_batch_ids = PayrollBatchEntry.effective.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id)
-        represented_batch_ids.concat(PayrollBatchExclusion.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id))
+        represented_batch_ids.concat(PayrollBatchExclusion.live.where(source_time_entry_id: entry.id).pluck(:payroll_batch_id))
         period_ids.concat(PayrollCalendarPeriod.where(status: "finalized", payroll_batch_id: represented_batch_ids).pluck(:id))
         PayrollCalendarPeriod
           .where(id: period_ids.uniq)

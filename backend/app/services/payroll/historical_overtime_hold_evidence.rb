@@ -8,7 +8,7 @@ module Payroll
       ids = entries.map(&:id)
       @batch_checksums = {}
       @rows = (rows || PayrollBatchEntry.effective.where(source_time_entry_id: ids).includes(:payroll_batch).to_a).group_by(&:source_time_entry_id)
-      @exclusions = (exclusions || PayrollBatchExclusion.where(source_time_entry_id: ids).includes(:payroll_batch).to_a).group_by(&:source_time_entry_id)
+      @exclusions = (exclusions || PayrollBatchExclusion.live.where(source_time_entry_id: ids).includes(:payroll_batch).to_a).group_by(&:source_time_entry_id)
     end
 
     def call(entry)

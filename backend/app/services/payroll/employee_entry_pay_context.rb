@@ -93,7 +93,7 @@ module Payroll
     end
 
     def latest_exclusions
-      @latest_exclusions ||= PayrollBatchExclusion.includes(:payroll_batch)
+      @latest_exclusions ||= PayrollBatchExclusion.live.includes(:payroll_batch)
         .where(source_time_entry_id: entry_ids)
         .order(:id)
         .to_a

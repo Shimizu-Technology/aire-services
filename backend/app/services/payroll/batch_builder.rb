@@ -767,7 +767,8 @@ module Payroll
       ids = entry_ids.to_a.compact.uniq
       return if ids.empty?
 
-      PayrollBatchExclusion
+      # A superseded batch never held these hours, so it is never the first.
+      PayrollBatchExclusion.live
         .where(source_time_entry_id: ids)
         .select("DISTINCT ON (source_time_entry_id, reason) source_time_entry_id, reason, first_excluded_batch_public_id, id")
         .order(:source_time_entry_id, :reason, :id)

@@ -47,7 +47,7 @@ module Payroll
         .order(:occurred_at, :id)
         .to_a
         .group_by { |event| [ event.source_time_entry_id, event.payroll_batch_id ] }
-      latest_exclusions = PayrollBatchExclusion
+      latest_exclusions = PayrollBatchExclusion.live
         .includes(:payroll_batch)
         .where(source_time_entry_id: entry_ids)
         .order(:source_time_entry_id, :id)

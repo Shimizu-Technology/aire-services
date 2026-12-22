@@ -152,6 +152,7 @@ module Payroll
         locked_at: period.status == "finalized" ? local(period.finalized_at) : nil,
         payroll_batch_id: period.payroll_batch&.public_id,
         delivery: delivery_json,
+        waiting_on_reopen: period.waiting_on_reopen,
         payroll_status: payroll_status_json,
         **hours_json
       }
@@ -197,7 +198,9 @@ module Payroll
     # The finalized-batch event AIRE sends at the lock. "Locked" but not
     # received usually means this hasn't arrived or Cornerstone refused it.
     def delivery_json
-      event = period.payroll_outbox_events.max_by { |row| [ row.occurred_at, row.id ] }
+      # A reopen supersedes the old batch's event on purpose; it is never sent and never stuck.
+      event = period.payroll_outbox_events.reject { |row| row.delivery_status == "superseded" }
+        .max_by { |row| [ row.occurred_at, row.id ] }
       return unless event
 
       stuck = event.delivery_status != "delivered" && event.occurred_at <= now - DELIVERY_STUCK_AFTER

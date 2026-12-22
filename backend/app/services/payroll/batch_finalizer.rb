@@ -9,6 +9,15 @@ module Payroll
     class ExistingBatchError < FinalizationError; end
     class PublishedCalendarError < FinalizationError; end
     class OutOfOrderFinalizationError < FinalizationError; end
+    # An earlier period was reopened and hasn't locked again. Not a failure: the
+    # scheduled finalizer leaves this period scheduled and tries again later.
+    class ReopenedPeriodPendingError < FinalizationError; end
+    # Messages raised by the lock reopen triggers (20261222100000).
+    DATABASE_REFUSALS = [
+      "a regular payroll batch must follow every superseded batch for its dates",
+      "a superseded payroll batch cannot be attached to a period",
+      "was superseded by a lock reopen"
+    ].freeze
 
     attr_reader :start_date, :end_date, :actor, :acknowledge_negative_adjustments, :negative_adjustment_note,
                 :manual_processing, :cutoff_at, :processed_at, :external_pay_period_id, :processing_note,
@@ -87,6 +96,7 @@ module Payroll
         checksum = CanonicalPayload.checksum(payload)
         batch = PayrollBatch.create!(
           public_id: reference,
+          reopen_generation: reopen_generation,
           allocation_contract_version: result.fetch(:payload)[:allocation_contract_version],
           start_date: result.fetch(:start_date),
           end_date: result.fetch(:end_date),
@@ -135,6 +145,14 @@ module Payroll
       batch
     rescue ActiveRecord::LockWaitTimeout
       raise FinalizationError, "Time tracking is busy. Wait a moment and finalize this payroll batch again."
+    rescue ActiveRecord::RecordNotUnique
+      raise ExistingBatchError, "A payroll batch already covers these dates. Refresh and try again."
+    rescue ActiveRecord::StatementInvalid => e
+      # The database's reopen guards back up the checks above; answer them as a
+      # refusal, not a server error.
+      raise unless DATABASE_REFUSALS.any? { |message| e.message.include?(message) }
+
+      raise FinalizationError, "These dates changed while this batch was being finalized. Refresh and try again."
     ensure
       record_source_ledger_blocking_window(source_ledger_locked_at, outcome) if source_ledger_locked_at
     end
@@ -269,6 +287,16 @@ module Payroll
     end
 
     def reject_out_of_order_automated_batch!
+      # Every kind of finalization waits: a later batch, automatic or manual,
+      # would leave the reopened period unable to lock again.
+      # Read under the batch lock, which Payroll::LockReopen also holds, so a
+      # reopen that committed first is always seen here.
+      reopened = PayrollCalendarPeriod.where(status: %w[scheduled failed]).where("end_date < ?", start_date)
+        .where(id: PayrollBatchSupersession.select(:payroll_calendar_period_id)).order(:start_date).first
+      if reopened
+        raise ReopenedPeriodPendingError,
+              "Waiting for the reopened period #{reopened.start_date.iso8601} to #{reopened.end_date.iso8601} to lock again"
+      end
       return unless automated_cutoff
 
       # Payroll order is the work period, not the snapshot instant: an earlier
@@ -362,6 +390,14 @@ module Payroll
       return unless (automated_cutoff || manual_calendar_lock) && payload.dig(:issues, :negative_adjustment_count).to_i.positive?
 
       true
+    end
+
+    # One more than the batches a lock reopen superseded for these dates.
+    def reopen_generation
+      PayrollBatchSupersession.joins(:payroll_batch)
+        .where(payroll_batches: { start_date: start_date, end_date: end_date })
+        .where("COALESCE(payroll_batches.payload->>'purpose', 'regular') = 'regular'")
+        .count
     end
 
     def build_reference(cutoff)
