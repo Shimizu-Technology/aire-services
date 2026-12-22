@@ -49,6 +49,7 @@ module Api
         def show
           batch = PayrollBatch.find_by!(public_id: params[:id])
           return render json: { error: "This supplemental claim was canceled before application", status: "canceled" }, status: :gone if batch.late_hours_canceled?
+          return render_superseded(batch) if batch.superseded?
 
           AuditLog.record!(
             action: "payroll_batch.retrieved",
@@ -68,6 +69,9 @@ module Api
 
         def processing_events
           batch = PayrollBatch.find_by!(public_id: params[:id])
+          # The database refuses these receipts too (refuse_superseded_payroll_batch_receipt).
+          return render_superseded(batch, status: :conflict) if batch.superseded?
+
           permitted = params.permit(
             :event_id,
             :status,
@@ -151,9 +155,30 @@ module Api
           render json: { error: e.message }, status: :unprocessable_entity
         rescue ActiveRecord::RecordInvalid => e
           render json: { error: e.record.errors.full_messages.join(", ") }, status: :unprocessable_entity
+        rescue ActiveRecord::StatementInvalid => e
+          # A reopen committed between the check above and the insert: the
+          # trigger took the batch row FOR SHARE and refused the receipt.
+          raise unless e.message.include?(SUPERSEDED_RECEIPT_MESSAGE)
+
+          render_superseded(PayrollBatch.find_by!(public_id: params[:id]), status: :conflict)
         end
 
         private
+
+        SUPERSEDED_RECEIPT_MESSAGE = "was superseded by a lock reopen"
+
+        # A batch a lock reopen replaced is never offered as finalized: Cornerstone
+        # must not apply it. 410 for a fetch; 409 for a receipt.
+        def render_superseded(batch, status: :gone)
+          supersession = batch.payroll_batch_supersession
+          render json: {
+            error: "This payroll batch was replaced when its lock was reopened",
+            status: "superseded",
+            readiness_status: "superseded",
+            superseded_at: supersession.superseded_at.iso8601,
+            reopen_id: supersession.reopen_id
+          }, status: status
+        end
 
         def record_entry_processing_event(batch, permitted, occurred_at:, metadata:)
           return record_frozen_entry_processing_event(batch, permitted, occurred_at: occurred_at, metadata: metadata) unless batch.payload["purpose"] == "supplemental"

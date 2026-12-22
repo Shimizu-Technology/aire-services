@@ -331,4 +331,137 @@ RSpec.describe Payroll::LockReopen do
       expect(period.reload.payroll_batch).to be_nil
     end
   end
+
+  describe "after a reopen" do
+    let!(:approved) { clocked_entry(2) }
+    let(:next_period) { PayrollCalendarPeriod.find_by!(external_pay_period_id: next_external_id) }
+
+    it "never sends the old batch's undelivered finalized event, even from a send already in flight" do
+      first = lock_now!
+      event = period.payroll_outbox_events.sole
+      expect(event.delivery_status).to eq("pending")
+
+      reopen!(first)
+
+      expect(event.reload).to have_attributes(delivery_status: "superseded", next_delivery_attempt_at: nil)
+      expect(PayrollOutboxEvent.due_at(1.day.from_now)).not_to include(event)
+      dispatcher = Payroll::OutboxDispatcher.new(event_id: event.id)
+      expect(dispatcher.send(:claim_event!)).to include(status: "superseded")
+      # A send that started before the reopen and then succeeds can't mark it delivered.
+      expect(dispatcher.send(:record_delivery!, 202)).to include(status: "superseded")
+      dispatcher.send(:record_failure!, StandardError.new("timeout"))
+      expect(event.reload.delivery_status).to eq("superseded")
+    end
+
+    it "keeps later periods waiting until the reopened period locks again, then lets them lock in order" do
+      first = lock_now!
+      reopen!(first)
+      later_due = next_period.cutoff_at + 1.minute
+
+      result = travel_to(later_due) { Payroll::ScheduledCutoffFinalizer.new(period_id: next_period.id, now: later_due).call }
+      expect(result).to include(status: "waiting")
+      expect(next_period.reload).to have_attributes(status: "scheduled", payroll_batch_id: nil, finalization_attempts: 0)
+
+      second = finalize_at_new_cutoff!
+      expect(second.public_id).not_to eq(first.public_id)
+      result = travel_to(later_due) { Payroll::ScheduledCutoffFinalizer.new(period_id: next_period.id, now: later_due).call }
+      expect(result).to include(status: "finalized")
+    end
+
+    it "enforces at most two reopens per period, in AIRE and in the database" do
+      first = lock_now!
+      reopen!(first)
+      second = finalize_at_new_cutoff!
+      @lock_publication = reopen_publication(first)
+      reopen!(second, cutoff_at: new_cutoff + 1.hour, version: 4)
+      third = travel_to(new_cutoff + 1.hour + 1.minute) { Payroll::ScheduledCutoffFinalizer.call_due && period.reload.payroll_batch }
+      expect(third).to be_present
+      expect(period.payroll_batch_supersessions.count).to eq(2)
+
+      expect { reopen!(third, cutoff_at: new_cutoff + 2.hours, version: 5) }
+        .to raise_error(Payroll::CalendarPeriodPublisher::ConflictError, /already reopened 2 times/)
+      expect do
+        PayrollBatchSupersession.create!(payroll_batch: third, payroll_calendar_period: period, reopen_id: SecureRandom.uuid,
+          publication_id: SecureRandom.uuid, schedule_version: 9, reason: "Forced third reopen", set_by: { "name" => "Test" },
+          previous_cutoff_at: new_cutoff + 1.hour, new_cutoff_at: new_cutoff + 3.hours, superseded_at: Time.current)
+      end.to raise_error(ActiveRecord::StatementInvalid, /already reopened twice/)
+    end
+
+    it "drops pending-overtime evidence from the replaced batch and names the new batch after the re-lock" do
+      start = dates.fetch(:start_date)
+      sunday = (start..start + 6).find(&:sunday?)
+      admin = create(:user, :admin)
+      manual = lambda do |date, hours|
+        create(:time_entry, user: employee, time_category: category, work_date: date,
+          start_time: work_time(date, 8), end_time: work_time(date, 8) + hours.hours, hours: hours,
+          entry_method: "manual", status: "completed", approval_status: "approved", approved_by: admin,
+          approved_at: 2.days.ago, overtime_status: "none", created_at: 2.days.ago, updated_at: 2.days.ago)
+      end
+      (1..5).each { |offset| manual.call(sunday + offset, 8) }
+      # Wholly overtime: no regular hours left in the workweek, so no baseline rows.
+      held = manual.call(sunday + 6, 2)
+      evidence = ->(entry) { Payroll::HistoricalOvertimeHoldEvidence.new(entries: [ entry ]).call(entry.reload) }
+
+      first = lock_now!
+      expect(PayrollBatchEntry.where(payroll_batch: first, source_time_entry_id: held.id)).not_to exist
+      expect(first.payroll_batch_exclusions.find_by!(source_time_entry_id: held.id).reason).to eq("pending_overtime")
+      expect(evidence.call(held)).to include(batch_id: first.public_id)
+
+      reopen!(first)
+      expect(evidence.call(held)).to be_nil
+
+      second = finalize_at_new_cutoff!
+      expect(second.payroll_batch_exclusions.find_by!(source_time_entry_id: held.id).reason).to eq("pending_overtime")
+      expect(evidence.call(held)).to include(batch_id: second.public_id, represented_regular_hours: "0.0")
+    end
+
+    describe "settlement cases racing the reopen" do
+      let!(:pending) { pending_manual_entry(4) }
+
+      it "never opens a case on the replaced batch from the capture job or reconciliation that read the period first" do
+        first = lock_now!
+        stale = PayrollCalendarPeriod.includes(:payroll_batch).find(period.id)
+        late = clocked_entry(5)
+        late.update_columns(created_at: 1.minute.from_now, updated_at: 1.minute.from_now)
+        reopen!(first)
+        cases_before = PayrollSettlementCase.count
+
+        # The capture job resumes with the period it read before the reopen.
+        allow(Payroll::SettlementCaseCoordinator).to receive(:relevant_periods_for).and_return([ stale ])
+        Payroll::SettlementCaseCoordinator.record_entry!(late.reload)
+        # Reconciliation resumes with the same stale period.
+        allow(Payroll::SettlementCaseCoordinator).to receive(:reconciliation_scope)
+          .and_return(PayrollCalendarPeriod.where(id: period.id))
+        Payroll::SettlementCaseCoordinator.sync_finalized_periods!
+
+        expect(PayrollSettlementCase.count).to eq(cases_before)
+        expect(PayrollSettlementCase.active.where(origin_payroll_batch: first)).to be_empty
+        expect(PayrollSettlementReconciliation.where(payroll_calendar_period: period)).to be_empty
+        expect do
+          PayrollSettlementCase.create!(source_time_entry_id: late.id, source_time_entry_version: late.lock_version,
+            source_user_id: late.user_id, origin_payroll_batch: first, origin_reason: "created_after_cutoff",
+            original_work_date: late.work_date, held_total_hours: 8, action_due_on: period.pay_date, source_snapshot: {})
+        end.to raise_error(ActiveRecord::StatementInvalid, /superseded by a lock reopen/)
+      end
+
+      it "treats a person's routing as a settlement change even when its reason copies AIRE's own" do
+        first = lock_now!
+        held = PayrollSettlementCase.find_by!(origin_payroll_batch: first, source_time_entry_id: pending.id)
+        Payroll::SettlementCaseRouter.new(settlement_case: held, destination_kind: "regular",
+          target_external_pay_period_id: next_external_id, action_due_on: next_period.pay_date.iso8601,
+          assigned_to_id: nil, reason: "Next published regular payroll", actor: create(:user, :admin)).call
+        expect(held.payroll_settlement_case_events.reorder(:id).last.metadata).to include("routing_source" => "manual")
+
+        expect { reopen!(first) }.to raise_error(Payroll::CalendarPeriodPublisher::ConflictError, /settlement change/)
+      end
+
+      it "still reopens over AIRE's own routing" do
+        first = lock_now!
+        held = PayrollSettlementCase.find_by!(origin_payroll_batch: first, source_time_entry_id: pending.id)
+        expect(held.payroll_settlement_case_events.reorder(:id).last.metadata).to include("routing_source" => "automatic")
+
+        expect { reopen!(first) }.not_to raise_error
+      end
+    end
+  end
 end

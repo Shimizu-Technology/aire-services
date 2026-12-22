@@ -77,19 +77,23 @@ Everything downstream reads the effective `cutoff_at`: the finalizer, the batch 
 
 Cornerstone Payroll can reopen a scheduled lock that AIRE already finalized, so managers get more time before the hours go to the regular run. It republishes the period as the next schedule version with `cutoff_source: "override"` and `cutoff_override.action: "reopen"`, which must also carry `supersedes_payroll_batch_id` (the finalized batch's public id) and the new `cutoff_at`. `spec/fixtures/files/aire_lock_reopen_publication.json` pins the payload in both repositories. There is no contract version bump: an AIRE build without this change refuses the unknown action and field (422), so the old batch stands.
 
-AIRE applies a reopen only when all of these hold, and otherwise answers 409 with a plain reason ending "so this lock can't be reopened. Use Pay late hours instead.":
+AIRE refuses a reopen in three ways:
 
-- the period is `finalized` under a scheduled lock, its batch is the one named, and the new cutoff is in the future and later than the current one;
-- the batch has no batch- or entry-level processing receipt (Cornerstone hasn't imported or processed it);
-- no later regular batch is live;
-- no manual paycheck (allocation revision), late-hours payment (supplemental entry or late-hours retirement), owner payment report or human settlement change was recorded for the period's hours after the lock.
+- **422, invalid publication.** A malformed reopen (no `supersedes_payroll_batch_id`, a batch id on another action, a new cutoff that has already passed, or another field the publisher rejects) is an `ArgumentError`, like any invalid publication.
+- **409, wrong state.** The period isn't `finalized` under a scheduled lock, its batch isn't the one named, the batch was already reopened, the period was already reopened twice, or the new cutoff isn't later than the current one. These messages say what's wrong; they don't carry the suffix below.
+- **409, claimed hours.** Something already depends on the locked hours. The message ends "so this lock can't be reopened. Use Pay late hours instead." That covers a batch- or entry-level processing receipt (Cornerstone imported or processed it), a later live regular batch, or a manual paycheck (allocation revision), late-hours payment (supplemental entry or late-hours retirement), owner payment report or human settlement change recorded for the period's hours after the lock. A routing change counts as human unless AIRE recorded it as automatic (`routing_source`), whatever its reason text says.
 
 Applying it, in one transaction:
 
 1. The batch row is locked (finalization advisory lock first, 5 seconds, then `503` with `Retry-After: 60`; the lock order is publisher lock, period row, batch advisory lock, batch row).
 2. An append-only `payroll_batch_supersessions` row records the batch, reason, actor, previous and new cutoff, schedule version and publication id. The batch itself is never changed or deleted.
-3. The period returns to `scheduled` with no batch. Settlement cases from the old batch close as `superseded` (event `rerouted`, reason `lock_reopened`); cases that had been routed into this period go back to it.
-4. AIRE audits `payroll_batch.superseded` and `payroll_calendar_period.lock_reopened`.
+3. The period returns to `scheduled` with no batch. Settlement cases from the old batch close with event `superseded` (status `superseded`). Cases from earlier batches that this period had taken in, held again or sent back return to it with event `rerouted`. Both carry `reason: "lock_reopened"`, the reopen id and the old batch id.
+4. Any `payroll_batch.finalized` event for the old batch that hasn't been delivered gets `delivery_status: "superseded"` and is never sent. A send already in flight can't mark it delivered.
+5. AIRE audits `payroll_batch.superseded` and `payroll_calendar_period.lock_reopened`.
+
+After a reopen, `GET /api/v1/payroll/batches/:id` for the old batch answers `410 Gone` with `status: "superseded"` (never `readiness_status: "finalized"`), and a processing receipt for it answers `409 Conflict` with the same body. Cornerstone must not apply it. Reconciliation and the settlement capture job never open cases on a superseded batch.
+
+Later periods wait for a reopened one: while an earlier period is reopened and hasn't locked again, the finalizer leaves later due periods scheduled (`status: "waiting"`) and tries again on the next sweep, so the reopened period can always lock first. If the reopened period can't lock at all, later periods stay waiting until an operator resolves it.
 
 At the new cutoff the finalizer creates a new batch with a new public id and `reopen_generation` one higher, and sends a fresh `payroll_batch.finalized` event. `PayrollBatch.live` and `PayrollBatchEntry.effective` leave superseded batches out, so the period's hours are counted once. Database triggers keep this true when code is wrong: a period can return from `finalized` to `scheduled` only with a matching supersession and a later, future cutoff; a superseded batch can't be attached again or receive processing receipts; and a new batch's `reopen_generation` must match the number of superseded batches for those dates. `GET` responses list `lock_reopens` on the period.
 

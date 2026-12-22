@@ -67,7 +67,11 @@ module Payroll
       return concurrent_replay if concurrent_replay
 
       Result.new(body: body, status: receipt.response_status, replayed: false, receipt: receipt)
-    rescue ActiveRecord::LockWaitTimeout
+    # A lock reopen takes the period row, then the batch lock; a late-hours
+    # command on the same finalized period takes them the other way round.
+    # PostgreSQL breaks that cycle, and whichever side it stops rolls back and
+    # retries (here 409, the reopen 503), so neither writes anything.
+    rescue ActiveRecord::LockWaitTimeout, ActiveRecord::Deadlocked
       error = ConflictError.new("Payroll finalization is busy. Refresh and retry this evidence command.")
       audit_failure(error)
       raise error

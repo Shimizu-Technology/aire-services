@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 class PayrollOutboxEvent < ApplicationRecord
-  DELIVERY_STATUSES = %w[pending failed delivered].freeze
+  # superseded: a lock reopen replaced the batch before this event was delivered.
+  DELIVERY_STATUSES = %w[pending failed delivered superseded].freeze
 
   belongs_to :payroll_calendar_period
 

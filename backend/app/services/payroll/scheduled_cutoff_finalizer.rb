@@ -45,6 +45,9 @@ module Payroll
       { period_id: period_id, status: batch ? "finalized" : "skipped", payroll_batch_id: batch&.public_id }
     rescue PeriodOwnershipFence::PeriodOwnedByNative => e
       { period_id: period_id, status: "fenced", code: e.code, error: e.message }
+    rescue BatchFinalizer::ReopenedPeriodPendingError => e
+      # Payroll order is kept: this period stays due and the next sweep tries again.
+      { period_id: period_id, status: "waiting", error: e.message }
     rescue StandardError => e
       record_failure!(e)
       { period_id: period_id, status: "failed", error: e.message }

@@ -90,6 +90,47 @@ class CreatePayrollBatchSupersessions < ActiveRecord::Migration[8.1]
         FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_payroll_batch_receipt();
     SQL
 
+    # At most two reopens per period, even if application code is wrong.
+    execute <<~SQL
+      CREATE FUNCTION public.limit_payroll_batch_supersessions_per_period() RETURNS trigger
+          LANGUAGE plpgsql
+          AS $$
+      BEGIN
+        PERFORM 1 FROM payroll_calendar_periods WHERE id = NEW.payroll_calendar_period_id FOR UPDATE;
+        IF (SELECT count(*) FROM payroll_batch_supersessions s WHERE s.payroll_calendar_period_id = NEW.payroll_calendar_period_id) >= 2 THEN
+          RAISE EXCEPTION 'payroll calendar period % was already reopened twice', NEW.payroll_calendar_period_id;
+        END IF;
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER payroll_batch_supersessions_limit BEFORE INSERT ON public.payroll_batch_supersessions
+        FOR EACH ROW EXECUTE FUNCTION public.limit_payroll_batch_supersessions_per_period();
+    SQL
+
+    # Settlement cases opened by reconciliation or the capture job must not
+    # attach to a batch a reopen replaced. The coordinator checks first; this
+    # backs it up for any other path.
+    execute <<~SQL
+      CREATE FUNCTION public.refuse_superseded_settlement_case_origin() RETURNS trigger
+          LANGUAGE plpgsql
+          AS $$
+      BEGIN
+        PERFORM 1 FROM payroll_batches WHERE id = NEW.origin_payroll_batch_id FOR SHARE;
+        IF EXISTS (SELECT 1 FROM payroll_batch_supersessions s WHERE s.payroll_batch_id = NEW.origin_payroll_batch_id) THEN
+          RAISE EXCEPTION 'payroll batch % was superseded by a lock reopen', NEW.origin_payroll_batch_id;
+        END IF;
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER payroll_settlement_cases_live_origin BEFORE INSERT ON public.payroll_settlement_cases
+        FOR EACH ROW EXECUTE FUNCTION public.refuse_superseded_settlement_case_origin();
+    SQL
+
+    # A finalized event for a replaced batch is never sent again.
+    remove_check_constraint :payroll_outbox_events, name: "check_payroll_outbox_delivery_status"
+    add_check_constraint :payroll_outbox_events, "delivery_status IN ('pending', 'failed', 'delivered', 'superseded')",
+                         name: "check_payroll_outbox_delivery_status"
+
     unchanged = PROTECTED_COLUMNS.map { |column| "NEW.#{column} IS NOT DISTINCT FROM OLD.#{column}" }.join("\n           AND ")
     execute <<~SQL
       CREATE OR REPLACE FUNCTION public.protect_payroll_calendar_period_after_cutoff() RETURNS trigger
@@ -215,6 +256,13 @@ class CreatePayrollBatchSupersessions < ActiveRecord::Migration[8.1]
     execute "DROP TRIGGER IF EXISTS payroll_entry_processing_events_live_batch ON public.payroll_entry_processing_events"
     execute "DROP TRIGGER IF EXISTS payroll_batch_processing_events_live_batch ON public.payroll_batch_processing_events"
     execute "DROP FUNCTION IF EXISTS public.refuse_superseded_payroll_batch_receipt()"
+    execute "DROP TRIGGER IF EXISTS payroll_batch_supersessions_limit ON public.payroll_batch_supersessions"
+    execute "DROP FUNCTION IF EXISTS public.limit_payroll_batch_supersessions_per_period()"
+    execute "DROP TRIGGER IF EXISTS payroll_settlement_cases_live_origin ON public.payroll_settlement_cases"
+    execute "DROP FUNCTION IF EXISTS public.refuse_superseded_settlement_case_origin()"
+    remove_check_constraint :payroll_outbox_events, name: "check_payroll_outbox_delivery_status"
+    add_check_constraint :payroll_outbox_events, "delivery_status IN ('pending', 'failed', 'delivered')",
+                         name: "check_payroll_outbox_delivery_status"
     execute "DROP TRIGGER IF EXISTS payroll_batch_supersessions_prevent_truncate ON public.payroll_batch_supersessions"
     execute "DROP TRIGGER IF EXISTS payroll_batch_supersessions_append_only ON public.payroll_batch_supersessions"
     drop_table :payroll_batch_supersessions

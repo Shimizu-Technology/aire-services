@@ -9,6 +9,9 @@ module Payroll
     class ExistingBatchError < FinalizationError; end
     class PublishedCalendarError < FinalizationError; end
     class OutOfOrderFinalizationError < FinalizationError; end
+    # An earlier period was reopened and hasn't locked again. Not a failure: the
+    # scheduled finalizer leaves this period scheduled and tries again later.
+    class ReopenedPeriodPendingError < FinalizationError; end
 
     attr_reader :start_date, :end_date, :actor, :acknowledge_negative_adjustments, :negative_adjustment_note,
                 :manual_processing, :cutoff_at, :processed_at, :external_pay_period_id, :processing_note,
@@ -271,6 +274,15 @@ module Payroll
 
     def reject_out_of_order_automated_batch!
       return unless automated_cutoff
+
+      # Read under the batch lock, which Payroll::LockReopen also holds, so a
+      # reopen that committed first is always seen here.
+      reopened = PayrollCalendarPeriod.where(status: %w[scheduled failed]).where("end_date < ?", start_date)
+        .where(id: PayrollBatchSupersession.select(:payroll_calendar_period_id)).order(:start_date).first
+      if reopened
+        raise ReopenedPeriodPendingError,
+              "Waiting for the reopened period #{reopened.start_date.iso8601} to #{reopened.end_date.iso8601} to lock again"
+      end
 
       # Payroll order is the work period, not the snapshot instant: an earlier
       # manual calendar may legitimately be locked after this scheduled cutoff.

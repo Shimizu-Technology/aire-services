@@ -22,18 +22,23 @@ module Payroll
     class ConflictError < StandardError; end
     class BusyError < StandardError; end
 
+    # Cornerstone Payroll offers at most this many; the database enforces it too
+    # (limit_payroll_batch_supersessions_per_period).
+    MAX_REOPENS = 2
+
     LOCK_TIMEOUT = "5s"
     REASON = "lock_reopened"
     # Events that mean hours entered or left a payment path.
+    # Routing events recorded before routing_source existed, and paths that don't
+    # set it, count as automatic only with one of these reasons and no audit row
+    # from SettlementCaseRouter (which a person's routing always has).
+    LEGACY_AUTOMATIC_ROUTING_REASONS = [
+      "Next published regular payroll", "no_settlement_delta_at_target_cutoff", "held_again_at_target_cutoff", REASON
+    ].freeze
     PAYMENT_EVENT_TYPES = %w[
       imported committed payment_prepared payment_issued payment_failed payment_voided
       payment_returned payment_cancelled settled marked_not_payable
     ].freeze
-    # Routing AIRE does on its own; anything else is a person's decision.
-    AUTOMATIC_ROUTING_REASONS = [
-      "Next published regular payroll", "no_settlement_delta_at_target_cutoff", "held_again_at_target_cutoff", REASON
-    ].freeze
-
     attr_reader :supersession
 
     def initialize(period:, attributes:, now:)
@@ -63,6 +68,7 @@ module Payroll
         superseded_at: @now
       )
       reopen_settlement_cases!(batch)
+      supersede_undelivered_events!(batch)
       record_audit!(batch)
       @supersession
     end
@@ -80,11 +86,27 @@ module Payroll
       end
       raise ConflictError, "Only scheduled locks can be reopened" unless @period.scheduled_lock_enforced?
       raise ConflictError, "This batch was already reopened" if batch.superseded?
+      if @period.payroll_batch_supersessions.count >= MAX_REOPENS
+        raise ConflictError, "This period was already reopened #{MAX_REOPENS} times"
+      end
       unless @attributes.fetch(:cutoff_at) > @period.cutoff_at
         raise ConflictError, "The new lock time must be after the lock being reopened"
       end
 
       batch
+    end
+
+    # A finalized event for this batch that hasn't reached Cornerstone is never
+    # sent. A send already in flight can't overwrite this (OutboxDispatcher), and
+    # Cornerstone refuses the replaced batch if that send lands.
+    def supersede_undelivered_events!(batch)
+      @period.payroll_outbox_events.lock
+        .where(delivery_status: %w[pending failed])
+        .where("payload->'payroll_batch'->>'id' = ?", batch.public_id)
+        .find_each do |event|
+          event.update!(delivery_status: "superseded", next_delivery_attempt_at: nil, delivery_enqueued_until: nil,
+            last_error: "Replaced when the lock was reopened")
+        end
     end
 
     def take_batch_lock!
@@ -147,8 +169,23 @@ module Payroll
           next true if PAYMENT_EVENT_TYPES.include?(event.event_type)
           next true if event.event_type == "included" && event.metadata["payroll_batch_id"] != batch.public_id
 
-          event.event_type.in?(%w[routed rerouted]) && !AUTOMATIC_ROUTING_REASONS.include?(event.metadata["reason"].to_s)
+          human_routing?(event)
         end
+      end
+    end
+
+    # Provenance comes from the code path that routed the case, never from the
+    # reason text alone: a person can type any reason.
+    def human_routing?(event)
+      return false unless event.event_type.in?(%w[routed rerouted])
+
+      case event.metadata["routing_source"]
+      when SettlementCaseCoordinator::AUTOMATIC_ROUTING then false
+      when SettlementCaseCoordinator::MANUAL_ROUTING then true
+      else
+        !LEGACY_AUTOMATIC_ROUTING_REASONS.include?(event.metadata["reason"].to_s) ||
+          AuditLog.where(action: "payroll_settlement_case.#{event.event_type}")
+            .where("metadata->>'event_id' = ?", event.event_id).exists?
       end
     end
 
@@ -169,7 +206,8 @@ module Payroll
     # held again or sent back return to this period, so the next lock sees
     # them exactly as the reopened one did.
     def reopen_settlement_cases!(batch)
-      metadata = { reason: REASON, reopen_id: @supersession.reopen_id, payroll_batch_id: batch.public_id }
+      metadata = { reason: REASON, reopen_id: @supersession.reopen_id, payroll_batch_id: batch.public_id,
+                   routing_source: SettlementCaseCoordinator::AUTOMATIC_ROUTING }
       PayrollSettlementCase.where(origin_payroll_batch: batch).active.lock.order(:id).each do |settlement_case|
         SettlementCaseCoordinator.transition!(
           settlement_case, status: "superseded", resolved_at: @now, event_type: "superseded", actor: nil, metadata: metadata

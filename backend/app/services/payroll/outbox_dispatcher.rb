@@ -154,6 +154,7 @@ module Payroll
       PayrollOutboxEvent.transaction do
         event = PayrollOutboxEvent.lock.find(event_id)
         return { event_id: event.event_id, status: "delivered" } if event.delivery_status == "delivered"
+        return { event_id: event.event_id, status: "superseded" } if event.delivery_status == "superseded"
         if event.payroll_calendar_period && PeriodOwnershipFence.period_fenced?(period: event.payroll_calendar_period, lock: "FOR SHARE")
           return { event_id: event.event_id, status: "fenced", code: PeriodOwnershipFence::NATIVE_OWNED_CODE }
         end
@@ -303,6 +304,9 @@ module Payroll
       PayrollOutboxEvent.transaction do
         event = PayrollOutboxEvent.lock.find(event_id)
         return { event_id: event.event_id, status: "delivered" } if event.delivery_status == "delivered"
+        # A reopen replaced the batch while this send was in flight. Cornerstone refuses the
+        # replaced batch; the event stays superseded so it is never sent again.
+        return { event_id: event.event_id, status: "superseded", response_status: status } if event.delivery_status == "superseded"
 
         event.update!(
           delivery_status: "delivered",
@@ -385,7 +389,7 @@ module Payroll
       public_event_id = nil
       PayrollOutboxEvent.transaction(requires_new: true) do
         event = PayrollOutboxEvent.lock.find(event_id)
-        return if event.delivery_status == "delivered"
+        return if event.delivery_status.in?(%w[delivered superseded])
 
         attempts = event.delivery_attempts
         public_event_id = event.event_id
