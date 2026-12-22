@@ -70,9 +70,11 @@ module Payroll
         new_cutoff_at: @attributes.fetch(:cutoff_at),
         superseded_at: @now
       )
-      reopen_settlement_cases!(batch)
-      take_send_lock!
-      supersede_undelivered_events!(batch)
+      busy_on_lock_conflict do
+        reopen_settlement_cases!(batch)
+        take_send_lock!
+        supersede_undelivered_events!(batch)
+      end
       record_audit!(batch)
       @supersession
     end
@@ -103,11 +105,22 @@ module Payroll
     # A finalized event for this batch that hasn't reached Cornerstone is never
     # sent. A send already in flight can't overwrite this (OutboxDispatcher), and
     # Cornerstone refuses the replaced batch if that send lands.
+    # A deadlock or lock timeout after the batch lock (settlement cases, the
+    # send lock, outbox rows) is the same "busy, retry" answer as before it.
+    def busy_on_lock_conflict
+      yield
+    rescue ActiveRecord::Deadlocked, ActiveRecord::LockWaitTimeout
+      raise BusyError, "Payroll finalization is busy. Retry this publication."
+    end
+
+    # Rows are locked in id order. The dispatcher's claim and the enqueue
+    # reservation each lock a single event row and no other outbox row, so they
+    # can't form a cycle with this.
     def supersede_undelivered_events!(batch)
-      @period.payroll_outbox_events.lock
+      @period.payroll_outbox_events
         .where(delivery_status: %w[pending failed])
         .where("payload->'payroll_batch'->>'id' = ?", batch.public_id)
-        .find_each do |event|
+        .order(:id).lock.to_a.each do |event|
           event.update!(delivery_status: "superseded", next_delivery_attempt_at: nil, delivery_enqueued_until: nil,
             last_error: "Replaced when the lock was reopened")
         end

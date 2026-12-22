@@ -52,6 +52,7 @@ module Payroll
       { period_id: period_id, status: "fenced", code: e.code, error: e.message }
     rescue BatchFinalizer::ReopenedPeriodPendingError => e
       # Payroll order is kept: this period stays due and the next sweep tries again.
+      rearm_waiting_failed_period!
       { period_id: period_id, status: "waiting", error: e.message }
     rescue StandardError => e
       record_failure!(e)
@@ -167,6 +168,24 @@ module Payroll
           issues: batch.issues
         }
       )
+    end
+
+    # A failed period an operator retried by hand may have no retry scheduled
+    # (or one in backoff). Waiting on an earlier reopened period is not a new
+    # failure, so its attempt count stays and the sweep picks it up again once
+    # that period has locked. Scheduled periods are always due already.
+    def rearm_waiting_failed_period!
+      return unless @force_retry
+
+      PayrollCalendarPeriod.transaction(requires_new: true) do
+        period = PayrollCalendarPeriod.lock.find_by(id: period_id)
+        next unless period&.status == "failed"
+
+        rearm_at = now + retry_delay([ period.finalization_attempts, 1 ].max)
+        next if period.next_finalization_attempt_at && period.next_finalization_attempt_at <= rearm_at
+
+        period.update!(next_finalization_attempt_at: rearm_at)
+      end
     end
 
     def record_failure!(error)

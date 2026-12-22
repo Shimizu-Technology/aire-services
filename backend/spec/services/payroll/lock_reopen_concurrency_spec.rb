@@ -218,8 +218,13 @@ RSpec.describe "Lock reopen versus settlement case capture" do
       end
       reopener.report_on_exception = false
       deadline = Time.now + wait
-      sleep 0.05 until (reopener[:pid] && waiting_on_lock?(reopener[:pid])) || !reopener.alive? || Time.now > deadline
-      expect(reopener).to be_alive # blocked on the batch row the capture holds FOR SHARE
+      blocked = false
+      until blocked || !reopener.alive? || Time.now > deadline
+        blocked = reopener[:pid].present? && waiting_on_lock?(reopener[:pid])
+        sleep 0.05 unless blocked
+      end
+      # The reopen must be seen waiting on the batch row the capture holds FOR SHARE.
+      expect(blocked).to be(true), "the reopen never waited on the capture's lock (alive: #{reopener.alive?})"
       release << :go
       finish(thread)
       expect(reopener.join(wait)&.value).to eq(:reopened)

@@ -325,6 +325,7 @@ module Payroll
       elsif period.status == "finalized" || period.cutoff_at <= now
         raise ConflictError, "A payroll period cannot be revised after its cutoff"
       end
+      reject_reopened_date_change!(period)
 
       if period.lock_mode != @derived_lock_mode || (period.cutoff_enforcement_starts_on && period.cutoff_enforcement_starts_on != @activation_date)
         raise ConflictError, "Published calendar lock mode is immutable"
@@ -356,6 +357,16 @@ module Payroll
         **reopened
       ))
       period
+    end
+
+    # A superseded batch keeps holding its work dates (PayrollBatch.live,
+    # TimeEntry#payroll_locked?) only while the period keeps them, so a
+    # reopened period's dates never move.
+    def reject_reopened_date_change!(period)
+      return unless period.payroll_batch_supersessions.exists?
+      return if attributes.fetch(:start_date) == period.start_date && attributes.fetch(:end_date) == period.end_date
+
+      raise ConflictError, "A reopened period keeps its dates. Publish other dates as a new period."
     end
 
     # Only a lock-now instant that already passed needs this; any other cutoff

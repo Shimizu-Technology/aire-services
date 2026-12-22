@@ -391,6 +391,47 @@ RSpec.describe Payroll::LockReopen do
       expect { reopen!(first) }.to raise_error(Payroll::CalendarPeriodPublisher::BusyError)
     end
 
+    it "keeps a reopened period's dates while its replaced batch still covers them" do
+      first = lock_now!
+      reopen!(first)
+      moved = override_publication(base, cutoff_at: new_cutoff + 1.hour, version: 4,
+        end_date: (dates.fetch(:end_date) - 1).iso8601)
+      expect { Payroll::CalendarPeriodPublisher.new(moved).call }
+        .to raise_error(Payroll::CalendarPeriodPublisher::ConflictError, /keeps its dates/)
+      expect(period.reload.end_date).to eq(dates.fetch(:end_date))
+    end
+
+    it "answers busy when a lock conflict hits after the batch lock" do
+      first = lock_now!
+      allow_any_instance_of(described_class).to receive(:reopen_settlement_cases!).and_raise(ActiveRecord::Deadlocked)
+      expect { reopen!(first) }.to raise_error(Payroll::CalendarPeriodPublisher::BusyError)
+      allow_any_instance_of(described_class).to receive(:reopen_settlement_cases!).and_call_original
+      allow_any_instance_of(described_class).to receive(:supersede_undelivered_events!).and_raise(ActiveRecord::LockWaitTimeout)
+      expect { reopen!(first) }.to raise_error(Payroll::CalendarPeriodPublisher::BusyError)
+      expect(first.reload).not_to be_superseded
+    end
+
+    it "re-arms a later failed period an operator retried while it waits on the reopened one" do
+      first = lock_now!
+      reopen!(first)
+      later_due = next_period.cutoff_at + 1.minute
+      PayrollCalendarPeriod.where(id: next_period.id).update_all(status: "failed", finalization_attempts: 2,
+        next_finalization_attempt_at: nil, last_finalization_error: "Source ledger was busy")
+
+      result = travel_to(later_due) do
+        Payroll::ScheduledCutoffFinalizer.new(period_id: next_period.id, now: later_due, force_retry: true).call
+      end
+      expect(result).to include(status: "waiting")
+      expect(next_period.reload).to have_attributes(status: "failed", finalization_attempts: 2)
+      expect(next_period.next_finalization_attempt_at).to be > later_due
+
+      finalize_at_new_cutoff!
+      sweep_at = [ next_period.next_finalization_attempt_at, later_due ].max + 1.second
+      expect(PayrollCalendarPeriod.due_at(sweep_at)).to include(next_period)
+      travel_to(sweep_at) { Payroll::ScheduledCutoffFinalizer.call_due(now: sweep_at) }
+      expect(next_period.reload.status).to eq("finalized")
+    end
+
     it "never sends an event a worker claimed before the reopen committed" do
       first = lock_now!
       event = period.payroll_outbox_events.sole
