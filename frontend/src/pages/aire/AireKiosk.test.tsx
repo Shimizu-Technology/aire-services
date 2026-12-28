@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
 import AireKiosk from './AireKiosk'
 
@@ -16,13 +16,14 @@ vi.mock('@clerk/clerk-react', () => ({ useClerk: () => ({ signOut: mocks.signOut
 vi.mock('../../components/time-tracking/PayrollCutoffNotice', () => ({ default: ({ kiosk }: { kiosk: { notice: unknown } }) => <div data-testid="warning">{kiosk.notice ? 'notice' : 'none'}</div> }))
 
 const employee = { id: 1, display_name: 'Avery', full_name: 'Avery Fixture' }
+const exitButton = 'Turn off time clock on this device'
 const category = { id: 1, name: 'Ground operations' }
 const idle = { clocked_in: false, can_clock_in: true, time_category: null }
 const working = { clocked_in: true, status: 'clocked_in', time_category: category }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mocks.lockKiosk.mockResolvedValue({})
+  mocks.lockKiosk.mockResolvedValue({ status: 204 })
   localStorage.clear()
   authMock.isSignedIn = true
   authMock.userRole = 'admin'
@@ -121,10 +122,10 @@ it('says a manager or admin unlocks it, and offers the way out only while locked
 
 it('hides the Admin and Home links on the shared device while unlocked', () => {
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  expect(screen.getByRole('button', { name: 'Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: exitButton })).toBeInTheDocument()
   expect(screen.queryByRole('link', { name: 'Admin' })).not.toBeInTheDocument()
   expect(screen.queryByRole('link', { name: 'Home' })).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: exitButton })).toBeInTheDocument()
 })
 
 async function verifyEmployee() {
@@ -191,7 +192,7 @@ it('renders the verified primary action before the supervisor controls', async (
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
   await verifyEmployee()
   const action = screen.getByRole('button', { name: 'Clock in' })
-  const lock = screen.getByRole('button', { name: 'Supervisor' })
+  const lock = screen.getByRole('button', { name: exitButton })
   expect(lock.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(action.parentElement).toHaveClass('fixed', 'bottom-0')
   expect(screen.getByRole('heading', { name: 'AIRE kiosk' })).toBeInTheDocument()
@@ -300,8 +301,8 @@ it.each(['lock', 'expiry'])('ignores verification finishing after %s', async rea
     render(<MemoryRouter><AireKiosk /></MemoryRouter>)
     await verifyEmployee()
     if (reason === 'lock') {
-      fireEvent.click(screen.getByRole('button', { name: 'Supervisor' }))
-      await act(async () => { fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Lock kiosk' })) })
+      fireEvent.click(screen.getByRole('button', { name: exitButton }))
+      await act(async () => { fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' })) })
     }
     else vi.setSystemTime(new Date('2100-01-01T00:00:00Z'))
     await act(async () => { resolve({ data: { employee, kiosk_token: 'token', current_status: idle, available_categories: [category] } }) })
@@ -417,15 +418,15 @@ it('clears a wrong PIN and provides keypad names and a main landmark', async () 
 
 it('requires confirmation to lock and provides a 44px supervisor target', async () => {
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  expect(screen.queryByRole('button', { name: 'Lock kiosk' })).not.toBeInTheDocument()
-  const supervisor = screen.getByRole('button', { name: 'Supervisor' })
+  expect(screen.queryByRole('button', { name: 'Turn off time clock' })).not.toBeInTheDocument()
+  const supervisor = screen.getByRole('button', { name: exitButton })
   expect(supervisor).toHaveClass('min-h-11')
   fireEvent.click(supervisor)
-  expect(screen.getByText("Staff can't clock in until a manager unlocks it.")).toBeInTheDocument()
+  expect(screen.getByText(/enter a supervisor or manager PIN to return to the staff sign-in page/i)).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
   expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
   fireEvent.click(supervisor)
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Lock kiosk' }))
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' }))
   await waitFor(() => expect(sessionStorage.getItem('aire_kiosk_access_session')).toBeNull())
 })
 
@@ -531,39 +532,77 @@ it('disables Switch work confirmation and controls while switching, then cools a
   expect(screen.getByRole('button', { name: 'Clock out' })).toBeDisabled()
 })
 
+it('leaves the supervisor signed in and stores nothing when they cancel setup', () => {
+  sessionStorage.clear()
+  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+  fireEvent.click(screen.getByRole('button', { name: 'Unlock kiosk' }))
+  const dialog = screen.getByRole('alertdialog', { name: 'Turn on the time clock on this device?' })
+  const cancel = within(dialog).getByRole('button', { name: 'Not now' })
+  expect(cancel).toHaveFocus()
+  expect(mocks.createAdminKioskSession).not.toHaveBeenCalled()
+  fireEvent.click(cancel)
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Unlock kiosk' })).toBeEnabled()
+  expect(mocks.createAdminKioskSession).not.toHaveBeenCalled()
+  expect(mocks.signOut).not.toHaveBeenCalled()
+  expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
+  expect(sessionStorage.getItem('aire_kiosk_access_session')).toBeNull()
+})
+
  it('signs the manager out after unlocking and exposes no workspace links', async () => {
   sessionStorage.clear()
   mocks.createAdminKioskSession.mockResolvedValue({ data: { kiosk_access_token: 'new-device', expires_at: '2099-01-01T00:00:00Z', unlocked_by: { full_name: 'Roke' } } })
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
   fireEvent.click(screen.getByRole('button', { name: 'Unlock kiosk' }))
+  expect(mocks.createAdminKioskSession).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on time clock' }))
   await waitFor(() => expect(mocks.signOut).toHaveBeenCalledWith({ redirectUrl: '/kiosk' }))
+  expect(mocks.createAdminKioskSession).toHaveBeenCalledTimes(1)
   expect(JSON.parse(localStorage.getItem('aire_kiosk_access_session')!).token).toBe('new-device')
   expect(screen.queryByRole('link')).not.toBeInTheDocument()
  })
 
- it('requires a fresh manager PIN before revoking kiosk access', async () => {
-  mocks.lockKiosk.mockResolvedValue({})
-  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  fireEvent.click(screen.getByRole('button', { name: 'Supervisor' }))
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } })
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Lock kiosk' }))
-  await waitFor(() => expect(mocks.lockKiosk).toHaveBeenCalledWith('access', '864200'))
-  await waitFor(() => expect(sessionStorage.getItem('aire_kiosk_access_session')).toBeNull())
- })
+function openKioskWithStaffSignIn() {
+  render(<MemoryRouter initialEntries={['/kiosk']}><Routes>
+    <Route path="/kiosk" element={<AireKiosk />} />
+    <Route path="/admin" element={<h1>Staff sign in</h1>} />
+  </Routes></MemoryRouter>)
+}
 
- it('clears a remotely revoked device when Lock returns 401', async () => {
+it.each([
+  { status: 204 },
+  { code: 'kiosk_device_revoked', error: 'Kiosk session expired', status: 401 },
+])('returns to normal staff sign-in after a supervisor PIN is submitted ($status)', async result => {
   authMock.isSignedIn = false
   authMock.userRole = null
-  mocks.lockKiosk.mockResolvedValue({ code: 'kiosk_device_revoked', error: 'Kiosk session expired', status: 401 })
-  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  expect(screen.queryByRole('button', { name: /sign in/i })).not.toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Supervisor' }))
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } })
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } }); fireEvent.click(screen.getByRole('button', { name: 'Lock kiosk' }))
-  await screen.findByRole('button', { name: 'Manager or admin sign in' })
+  const saved = sessionStorage.getItem('aire_kiosk_access_session')!
+  localStorage.setItem('aire_kiosk_access_session', saved)
+  mocks.lockKiosk.mockResolvedValue(result)
+  openKioskWithStaffSignIn()
+  fireEvent.click(screen.getByRole('button', { name: exitButton }))
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' }))
+  await screen.findByRole('heading', { name: 'Staff sign in' })
+  expect(mocks.lockKiosk).toHaveBeenCalledWith('access', '864200')
   expect(sessionStorage.getItem('aire_kiosk_access_session')).toBeNull()
   expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
- })
+})
+
+it('continues an existing device session without creating one again', async () => {
+  authMock.isSignedIn = false
+  authMock.userRole = null
+  const saved = sessionStorage.getItem('aire_kiosk_access_session')!
+  sessionStorage.clear()
+  localStorage.setItem('aire_kiosk_access_session', saved)
+  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+  await verifyEmployee()
+  expect(mocks.aireKioskVerify).toHaveBeenCalledWith('1234', 'access')
+  expect(screen.getByText('Avery Fixture')).toBeVisible()
+  expect(screen.getByText(/this device only opens the shared time clock/i)).toBeVisible()
+  expect(mocks.createAdminKioskSession).not.toHaveBeenCalled()
+  expect(mocks.signOut).not.toHaveBeenCalled()
+  expect(localStorage.getItem('aire_kiosk_access_session')).toBe(saved)
+})
 
  it('revokes a newly issued device when Clerk sign-out fails', async () => {
   sessionStorage.clear()
@@ -571,22 +610,52 @@ it('disables Switch work confirmation and controls while switching, then cools a
   mocks.signOut.mockRejectedValueOnce(new Error('Provider unavailable'))
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
   fireEvent.click(screen.getByRole('button', { name: 'Unlock kiosk' }))
+  expect(mocks.createAdminKioskSession).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on time clock' }))
   await waitFor(() => expect(mocks.revokeKioskSession).toHaveBeenCalledWith('orphan'))
   expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
  })
 
-it('keeps a wrong manager PIN inside the lock dialog and refuses an empty PIN locally', async () => {
-  mocks.lockKiosk.mockResolvedValue({ error: 'Invalid PIN', status: 422 })
+it.each([403, 422])('refuses a worker or wrong PIN and keeps the kiosk active (%i)', async status => {
+  mocks.lockKiosk.mockResolvedValue({ error: 'Invalid PIN', status })
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  fireEvent.click(screen.getByRole('button', { name: 'Supervisor' }))
+  fireEvent.click(screen.getByRole('button', { name: exitButton }))
   const dialog = screen.getByRole('alertdialog')
-  expect(within(dialog).getByRole('button', { name: 'Lock kiosk' })).toBeDisabled()
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Lock kiosk' }))
+  expect(within(dialog).getByRole('button', { name: 'Turn off time clock' })).toBeDisabled()
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off time clock' }))
   expect(mocks.lockKiosk).not.toHaveBeenCalled()
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '0000' } })
-  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Lock kiosk' })) })
-  expect(within(dialog).getByRole('alert')).toHaveTextContent("That isn't a manager PIN")
-  expect(screen.getByRole('button', { name: 'Supervisor' })).toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '0000' } })
+  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off time clock' })) })
+  expect(within(dialog).getByRole('alert')).toHaveTextContent('Enter a supervisor or manager PIN and try again.')
+  expect(screen.getByLabelText('Supervisor PIN')).toHaveValue('')
+  expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
+  expect(screen.getByRole('button', { name: exitButton })).toBeInTheDocument()
+})
+
+it('keeps the kiosk active when offline and allows retry', async () => {
+  mocks.lockKiosk.mockResolvedValueOnce({ error: 'Failed to fetch' })
+  openKioskWithStaffSignIn()
+  fireEvent.click(screen.getByRole('button', { name: exitButton }))
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Check your internet connection, then try again.')
+  expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Staff sign in' })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' }))
+  await screen.findByRole('heading', { name: 'Staff sign in' })
+})
+
+it('keeps setup open when offline without signing out or storing a session', async () => {
+  sessionStorage.clear()
+  mocks.createAdminKioskSession.mockResolvedValueOnce({ error: 'Failed to fetch' })
+  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+  fireEvent.click(screen.getByRole('button', { name: 'Unlock kiosk' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on time clock' }))
+  const dialog = screen.getByRole('alertdialog')
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent('Check your internet connection, then try again.')
+  expect(within(dialog).getByRole('button', { name: 'Not now' })).toBeEnabled()
+  expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
+  expect(mocks.signOut).not.toHaveBeenCalled()
 })
 
 it('clears revoked device access and explains that a refused clock-in was not saved', async () => {
@@ -597,7 +666,7 @@ it('clears revoked device access and explains that a refused clock-in was not sa
   await verifyEmployee()
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Clock in' })) })
   expect(screen.getByRole('alert')).toHaveTextContent("This kiosk was locked by an admin. Your clock-in wasn't saved.")
-  expect(screen.queryByRole('button', { name: 'Supervisor' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: exitButton })).not.toBeInTheDocument()
   expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
 })
 
@@ -611,7 +680,7 @@ it.each([
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Clock in' })) })
   expect(screen.getByText('Waiting for PIN')).toBeInTheDocument()
   expect(screen.getByRole('alert')).toHaveTextContent('Please enter your PIN again.')
-  expect(screen.getByRole('button', { name: 'Supervisor' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: exitButton })).toBeInTheDocument()
   expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
 })
 
@@ -619,8 +688,8 @@ it('shows the manager PIN lockout message', async () => {
   const error = 'Your PIN is locked for now. Ask a manager to reset it, or try again after 4:00 PM.'
   mocks.lockKiosk.mockResolvedValue({ error, status: 422 })
   render(<MemoryRouter><AireKiosk /></MemoryRouter>)
-  fireEvent.click(screen.getByRole('button', { name: 'Supervisor' }))
-  fireEvent.change(screen.getByLabelText('Manager PIN'), { target: { value: '864200' } })
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Lock kiosk' })) })
+  fireEvent.click(screen.getByRole('button', { name: exitButton }))
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' })) })
   expect(within(screen.getByRole('alertdialog')).getByRole('alert')).toHaveTextContent(error)
 })
