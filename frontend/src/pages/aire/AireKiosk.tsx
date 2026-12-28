@@ -26,6 +26,16 @@ const IDLE_RESET_MS = 30_000
 const SUCCESS_RESET_MS = 8_000
 const SESSION_LIMIT_MS = 5 * 60_000
 const WARNING_MS = 10_000
+const REQUEST_LIMIT_MS = 20_000
+
+// A request that never answers must not leave the shared tablet stuck on a busy dialog.
+function withinLimit<T>(request: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The request took too long')), REQUEST_LIMIT_MS)
+  })
+  return Promise.race([request, limit]).finally(() => clearTimeout(timer))
+}
 function formatActionLabel(action: KioskAction) {
   switch (action) {
     case 'clock_in':
@@ -164,7 +174,6 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     setConfirmClockOut(false)
     setEarlier(false)
     setStopTime('')
-    setConfirmLock(false)
     setConfirmSwitch(false)
     setIdleWarning(null)
     sessionGeneration.current += 1
@@ -188,6 +197,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   const lockDevice = useCallback((action?: KioskAction | null, uncertain = false) => {
     clearKioskSession()
     setKioskAccessSession(null)
+    setConfirmLock(false)
     clearSession()
     setError(uncertain
       ? 'This kiosk was locked by an admin. We could not confirm whether your action was saved. Ask a manager to check your time before trying again.'
@@ -206,6 +216,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
 
     clearKioskSession()
     setKioskAccessSession(null)
+    setConfirmLock(false)
     clearSession()
   }, [clearSession, kioskAccessSession])
 
@@ -507,7 +518,17 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     setUnlockError('')
     setError(null)
 
-    const result = await api.createAdminKioskSession()
+    const request = api.createAdminKioskSession()
+    let result: Awaited<typeof request>
+    try {
+      result = await withinLimit(request)
+    } catch {
+      // If the server answers after we stopped waiting, don't leave a clock on that nobody is using.
+      void request.then((late) => late.data && api.revokeKioskSession(late.data.kiosk_access_token)).catch(() => undefined)
+      setUnlockError('Check your internet connection, then try again.')
+      setUnlocking(false)
+      return
+    }
     if (result.error || !result.data) {
       setUnlockError(result.status
         ? result.error || 'Could not turn on the time clock. Try again.'
@@ -535,35 +556,57 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   const handleLock = async () => {
     if (locking || (isClerkEnabled && (!kioskAccessToken || !/^\d{4,8}$/.test(managerPin)))) return
     setLockError('')
-    if (isClerkEnabled) {
-      setLocking(true)
-      const connectionError = 'Could not turn off the time clock. Check your internet connection, then try again.'
-      try {
-        const result = await api.lockKiosk(kioskAccessToken || '', managerPin)
-        if (result.status !== 204 && !sessionRefused(result)) {
-          if (result.error && /locked for now|try again after/i.test(result.error)) {
-            setLockError(result.error)
-          } else if (result.status === 403 || result.status === 422) {
-            setLockError('Enter a supervisor or manager PIN and try again.')
-            setManagerPin('')
-          } else {
-            setLockError(connectionError)
-          }
-          return
-        }
-      } catch {
-        setLockError(connectionError)
-        return
-      } finally {
-        setLocking(false)
-      }
+    if (!isClerkEnabled) {
+      setManagerPin('')
+      setConfirmLock(false)
+      clearSession()
+      return
     }
 
+    setLocking(true)
+    const connectionError = 'Could not turn off the time clock. Check your internet connection, then try again.'
+    try {
+      const result = await withinLimit(api.lockKiosk(kioskAccessToken || '', managerPin))
+      if (result.status !== 204 && !sessionRefused(result)) {
+        if (result.status === 429) {
+          setLockError('Too many PIN tries. Wait 5 minutes, then try again.')
+        } else if (result.error && /locked for now|try again after/i.test(result.error)) {
+          setLockError(result.error)
+        } else if (result.status === 403 || result.status === 422) {
+          setLockError('Enter a supervisor or manager PIN and try again.')
+          setManagerPin('')
+        } else {
+          setLockError(connectionError)
+        }
+        setLocking(false)
+        return
+      }
+    } catch {
+      setLockError(connectionError)
+      setLocking(false)
+      return
+    }
+
+    // The clock is off. Whoever turned it on may still be signed in here if their
+    // earlier sign-out didn't finish, so end that before opening the staff side.
     setManagerPin('')
     clearKioskSession()
+    let signedOut = true
+    try {
+      await withinLimit(signOut({ redirectUrl: '/admin' }))
+    } catch {
+      signedOut = false
+    }
     setKioskAccessSession(null)
+    setConfirmLock(false)
     clearSession()
-    if (isClerkEnabled) navigate('/admin', { replace: true })
+    setLocking(false)
+    if (signedOut) {
+      navigate('/admin', { replace: true })
+    } else {
+      setSignOutProblem(true)
+      setError('The time clock is off, but sign-out failed. Sign out before using this shared tablet.')
+    }
   }
 
   const canClockIn = !!employee && !status?.clocked_in && status?.can_clock_in !== false && categories.length > 0 && selectedCategoryId !== null
@@ -891,7 +934,9 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
         open={confirmLock}
         onCancel={() => { setManagerPin(''); setConfirmLock(false) }}
         title="Turn off the time clock on this device?"
-        description="Enter a supervisor or manager PIN to return to the staff sign-in page. Staff can use this device to clock in again after a supervisor turns the time clock back on."
+        description={isClerkEnabled
+          ? 'Enter a supervisor or manager PIN to return to the staff sign-in page. Staff can use this device to clock in again after a supervisor turns the time clock back on.'
+          : 'Staff sign-in is off in local development, so this only clears the current PIN. The time clock stays on.'}
         confirmLabel="Turn off time clock"
         confirmDisabled={isClerkEnabled && !/^\d{4,8}$/.test(managerPin)}
         busy={locking}

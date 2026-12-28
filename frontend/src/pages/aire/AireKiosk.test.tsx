@@ -693,3 +693,91 @@ it('shows the manager PIN lockout message', async () => {
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' })) })
   expect(within(screen.getByRole('alertdialog')).getByRole('alert')).toHaveTextContent(error)
 })
+
+function submitSupervisorPin() {
+  fireEvent.click(screen.getByRole('button', { name: exitButton }))
+  fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '864200' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Turn off time clock' }))
+}
+
+it('says to wait when there were too many PIN tries', async () => {
+  mocks.lockKiosk.mockResolvedValue({ error: 'Rate limit exceeded. Please try again later.', status: 429 })
+  render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+  submitSupervisorPin()
+  const message = await within(screen.getByRole('alertdialog')).findByRole('alert')
+  expect(message).toHaveTextContent('Too many PIN tries. Wait 5 minutes, then try again.')
+  expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
+})
+
+it('lets the supervisor try again when turning the clock off never answers', async () => {
+  vi.useFakeTimers()
+  try {
+    mocks.lockKiosk.mockImplementationOnce(() => new Promise(() => undefined))
+    render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+    submitSupervisorPin()
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Check your internet connection, then try again.')
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled()
+    expect(within(dialog).getByRole('button', { name: 'Turn off time clock' })).toBeEnabled()
+    expect(sessionStorage.getItem('aire_kiosk_access_session')).not.toBeNull()
+  } finally { vi.useRealTimers() }
+})
+
+it('turns off a clock the server starts after setup stopped waiting', async () => {
+  vi.useFakeTimers()
+  try {
+    sessionStorage.clear()
+    let answer!: (result: unknown) => void
+    mocks.createAdminKioskSession.mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
+    render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock kiosk' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Turn on time clock' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    const dialog = screen.getByRole('alertdialog')
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Check your internet connection, then try again.')
+    expect(within(dialog).getByRole('button', { name: 'Not now' })).toBeEnabled()
+    await act(async () => { answer({ data: { kiosk_access_token: 'late', expires_at: '2099-01-01T00:00:00Z', unlocked_by: { full_name: 'Roke' } } }) })
+    expect(mocks.revokeKioskSession).toHaveBeenCalledWith('late')
+    expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
+    expect(mocks.signOut).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
+
+it('signs out whoever is still signed in before opening the staff side', async () => {
+  let finish!: () => void
+  openKioskWithStaffSignIn()
+  await act(async () => undefined)
+  mocks.signOut.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  submitSupervisorPin()
+  await waitFor(() => expect(mocks.signOut).toHaveBeenLastCalledWith({ redirectUrl: '/admin' }))
+  expect(localStorage.getItem('aire_kiosk_access_session')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Staff sign in' })).not.toBeInTheDocument()
+  await act(async () => finish())
+  expect(screen.getByRole('heading', { name: 'Staff sign in' })).toBeInTheDocument()
+})
+
+it('never opens the staff side when sign-out fails after the clock is off', async () => {
+  openKioskWithStaffSignIn()
+  await act(async () => undefined)
+  mocks.signOut.mockRejectedValueOnce(new Error('Provider unavailable'))
+  submitSupervisorPin()
+  expect(await screen.findByRole('button', { name: 'Retry sign-out' })).toBeInTheDocument()
+  expect(screen.getByRole('alert')).toHaveTextContent('The time clock is off, but sign-out failed.')
+  expect(screen.queryByRole('heading', { name: 'Staff sign in' })).not.toBeInTheDocument()
+  expect(sessionStorage.getItem('aire_kiosk_access_session')).toBeNull()
+})
+
+it('keeps the supervisor PIN dialog open when the worker behind it times out', async () => {
+  vi.useFakeTimers()
+  try {
+    render(<MemoryRouter><AireKiosk /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: '1' }))
+    fireEvent.click(screen.getByRole('button', { name: exitButton }))
+    fireEvent.change(screen.getByLabelText('Supervisor PIN'), { target: { value: '8642' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(41_000) })
+    expect(screen.getByLabelText('Supervisor PIN')).toHaveValue('8642')
+    expect(screen.getByText('——————')).toBeInTheDocument()
+  } finally { vi.useRealTimers() }
+})
