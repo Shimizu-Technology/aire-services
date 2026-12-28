@@ -205,7 +205,9 @@ function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: 
 
   const lockDevice = useCallback((action?: KioskAction | null, uncertain = false) => {
     if (!kioskAccessSession) return
-    if (exitRequestedFor.current === kioskAccessSession.token) {
+    // The clock ended while the manager who turned it on is still signed in here,
+    // or after a supervisor asked to exit: finish sign-out before staff pages open.
+    if (isSignedIn || exitRequestedFor.current === kioskAccessSession.token) {
       beginKioskExit(kioskAccessSession.token)
       return
     }
@@ -218,7 +220,7 @@ function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: 
       : action
       ? `This kiosk was locked by an admin. Your ${action === 'clock_in' ? 'clock-in' : action === 'clock_out' ? 'clock-out' : 'change'} wasn't saved.`
       : 'This kiosk was locked by an admin. Ask a manager to unlock it.')
-  }, [clearSession, kioskAccessSession])
+  }, [clearSession, isSignedIn, kioskAccessSession])
   const sessionRefused = (result: { code?: string }) => result.code === 'kiosk_device_revoked'
   const endEmployeeSession = () => { clearSession(); setError('Please enter your PIN again.') }
   const employeeRefused = (result: { code?: string }) => result.code === 'kiosk_employee_session_refused'
@@ -227,7 +229,7 @@ function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: 
   const clearExpiredKioskAccessSession = useCallback(() => {
     if (!kioskAccessSession) return
     if (new Date(kioskAccessSession.expiresAt).getTime() > Date.now()) return
-    if (exitRequestedFor.current === kioskAccessSession.token) {
+    if (isSignedIn || exitRequestedFor.current === kioskAccessSession.token) {
       beginKioskExit(kioskAccessSession.token)
       return
     }
@@ -236,7 +238,7 @@ function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: 
     setKioskAccessSession(null)
     setConfirmLock(false)
     clearSession()
-  }, [clearSession, kioskAccessSession])
+  }, [clearSession, isSignedIn, kioskAccessSession])
 
   // Only deliberate session controls call this. A backdrop tap cannot renew identity.
   const bumpIdleTimer = useCallback(() => {
@@ -586,7 +588,11 @@ function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: 
     exitRequestedFor.current = kioskAccessToken
     const connectionError = 'Could not turn off the time clock. Check your internet connection, then try again.'
     try {
-      const result = await withinLimit(api.lockKiosk(kioskAccessToken || '', managerPin))
+      const token = kioskAccessToken || ''
+      const request = api.lockKiosk(token, managerPin)
+      // An answer that arrives after we stopped waiting still turned this clock off.
+      void request.then(late => { if (late.status === 204) beginKioskExit(token) }, () => undefined)
+      const result = await withinLimit(request)
       if (result.status !== 204 && !sessionRefused(result)) {
         if (result.status) exitRequestedFor.current = null
         if (result.status === 429) {

@@ -951,6 +951,55 @@ it('keeps the staff route closed when retry confirms a timed-out lock had worked
   } finally { vi.useRealTimers() }
 })
 
+it('finishes the exit when the lock answer arrives after the limit', async () => {
+  vi.useFakeTimers()
+  try {
+    useSharedDeviceSession()
+    holdClerkSignOut()
+    const operation = deferred<{ status: number }>()
+    mocks.lockKiosk.mockReturnValueOnce(operation.promise)
+    openKioskWithStaffSignIn()
+    submitSupervisorPin()
+    await tick(20_000)
+    expect(within(screen.getByRole('alertdialog')).getByRole('alert')).toHaveTextContent('Check your internet connection, then try again.')
+    await act(async () => operation.finish({ status: 204 }))
+    expect(finishing()).toBeVisible()
+    staffRoute()
+    expect(workspace()).not.toBeInTheDocument()
+    await act(async () => changeAuth(false))
+    expect(signIn()).toBeVisible()
+  } finally { vi.useRealTimers() }
+})
+
+it('keeps the workspace closed when an admin ends the clock before the manager is signed out', async () => {
+  useSharedDeviceSession()
+  holdClerkSignOut()
+  openKioskWithStaffSignIn()
+  mocks.aireKioskVerify.mockResolvedValue({ code: 'kiosk_device_revoked', error: 'Kiosk is locked.', status: 422 })
+  await verifyEmployee()
+  expect(finishing()).toBeVisible()
+  staffRoute()
+  expect(workspace()).not.toBeInTheDocument()
+  await act(async () => changeAuth(false))
+  expect(signIn()).toBeVisible()
+})
+
+it('keeps the workspace closed when the clock expires before the manager is signed out', async () => {
+  vi.useFakeTimers()
+  try {
+    localStorage.setItem('aire_kiosk_access_session', JSON.stringify({ token: 'access', expiresAt: new Date(Date.now() + 90_000).toISOString(), unlockedBy: 'QA' }))
+    sessionStorage.clear()
+    holdClerkSignOut()
+    openKioskWithStaffSignIn()
+    await tick(125_000)
+    expect(finishing()).toBeVisible()
+    staffRoute()
+    expect(workspace()).not.toBeInTheDocument()
+    await act(async () => changeAuth(false))
+    expect(signIn()).toBeVisible()
+  } finally { vi.useRealTimers() }
+})
+
 it('lets a newly turned-on clock recover if sign-out hangs', async () => {
   vi.useFakeTimers()
   try {
