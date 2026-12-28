@@ -123,19 +123,23 @@ function LocationProbe() {
 }
 
 it.each(['approved', 'past'])('restores %s and the Sunday week from the URL, preserving filters through Back', async (view) => {
-  render(<MemoryRouter initialEntries={[`/admin/approvals?kind=leave&dept=cfi&leave_view=${view}&week=2026-11-16`]}>
-    <ToastProvider><LeaveOverview requests={[]} viewerId={4} onChanged={changed} matchesPerson={() => true} matchesDates={() => true} /></ToastProvider>
-    <LocationProbe />
-  </MemoryRouter>)
-  expect(screen.getByRole('button', { name: view === 'approved' ? 'Approved' : 'Past decisions' })).toHaveAttribute('aria-pressed', 'true')
-  expect(screen.getByText(/Sun, Nov 15 – Sat, Nov 21/)).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Next week' }))
-  expect(screen.getByText(/Sun, Nov 22 – Sat, Nov 28/)).toBeInTheDocument()
-  expect(screen.getByTestId('location')).toHaveTextContent(`kind=leave&dept=cfi&leave_view=${view}&week=2026-11-22`)
-  fireEvent.click(screen.getByRole('button', { name: 'Waiting' }))
-  expect(screen.getByTestId('location')).toHaveTextContent('leave_view=waiting')
-  fireEvent.click(screen.getByRole('button', { name: 'Browser Back' }))
-  expect(screen.getByRole('button', { name: view === 'approved' ? 'Approved' : 'Past decisions' })).toHaveAttribute('aria-pressed', 'true')
+  // "Next week" counts from today, so pin today to the week in the URL.
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-17T02:00:00Z') })
+  try {
+    render(<MemoryRouter initialEntries={[`/admin/approvals?kind=leave&dept=cfi&leave_view=${view}&week=2026-11-16`]}>
+      <ToastProvider><LeaveOverview requests={[]} viewerId={4} onChanged={changed} matchesPerson={() => true} matchesDates={() => true} /></ToastProvider>
+      <LocationProbe />
+    </MemoryRouter>)
+    expect(screen.getByRole('button', { name: view === 'approved' ? 'Approved' : 'Past decisions' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText(/Sun, Nov 15 – Sat, Nov 21/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Next week' }))
+    expect(screen.getByText(/Sun, Nov 22 – Sat, Nov 28/)).toBeInTheDocument()
+    expect(screen.getByTestId('location')).toHaveTextContent(`kind=leave&dept=cfi&leave_view=${view}&week=2026-11-22`)
+    fireEvent.click(screen.getByRole('button', { name: 'Waiting' }))
+    expect(screen.getByTestId('location')).toHaveTextContent('leave_view=waiting')
+    fireEvent.click(screen.getByRole('button', { name: 'Browser Back' }))
+    expect(screen.getByRole('button', { name: view === 'approved' ? 'Approved' : 'Past decisions' })).toHaveAttribute('aria-pressed', 'true')
+  } finally { vi.useRealTimers() }
 })
 
 it('includes Sunday absences and excludes the following Sunday from the roster', async () => {

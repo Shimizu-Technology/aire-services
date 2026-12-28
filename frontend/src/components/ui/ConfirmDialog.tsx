@@ -16,6 +16,8 @@ export interface ConfirmDialogProps {
   /** A verb for the action, e.g. "Delete shift" or "Approve 12 entries". */
   confirmLabel: string
   cancelLabel?: string
+  /** Highlight Cancel and place it first on small screens. */
+  preferCancel?: boolean
   /** `danger` uses a red action and focuses Cancel first. */
   tone?: 'default' | 'danger'
   /** Shows a spinner on the action and blocks closing while work runs. */
@@ -42,6 +44,7 @@ function OpenConfirmDialog({
   details,
   confirmLabel,
   cancelLabel = 'Cancel',
+  preferCancel = false,
   tone = 'default',
   busy = false,
   confirmDisabled = false,
@@ -55,7 +58,7 @@ function OpenConfirmDialog({
   const dialogRef = useRef<HTMLDivElement>(null)
   const [typed, setTyped] = useState('')
   const danger = tone === 'danger'
-  const initialFocus = requireText ? '[data-confirm-input]' : danger ? '[data-confirm-cancel]' : '[data-confirm-action]'
+  const initialFocus = requireText ? '[data-confirm-input]' : danger || preferCancel ? '[data-confirm-cancel]' : '[data-confirm-action]'
   useDialogFocus(true, dialogRef, () => { if (!busy) onCancel() }, `[data-confirm-initial-focus], ${initialFocus}`)
   const buttonWidth = alternate ? 'w-full' : 'w-full sm:w-auto'
   const blocked = Boolean(requireText) && typed.trim() !== requireText
@@ -109,8 +112,8 @@ function OpenConfirmDialog({
           </div>
         )}
         {/* Three choices don't fit side by side in a dialog this narrow, so they stack. */}
-        <div className={cx('mt-6 flex shrink-0 flex-col-reverse gap-2', !alternate && 'sm:flex-row sm:justify-end')}>
-          <Button data-confirm-cancel variant="secondary" onClick={onCancel} disabled={busy} className={buttonWidth}>
+        <div className={cx('mt-6 flex shrink-0 gap-2', preferCancel ? 'flex-col' : 'flex-col-reverse', !alternate && 'sm:flex-row sm:justify-end')}>
+          <Button data-confirm-cancel variant={preferCancel ? 'primary' : 'secondary'} onClick={onCancel} disabled={busy} className={buttonWidth}>
             {cancelLabel}
           </Button>
           {alternate && (
@@ -125,7 +128,7 @@ function OpenConfirmDialog({
           )}
           <Button
             data-confirm-action
-            variant={danger ? 'danger' : 'primary'}
+            variant={danger ? 'danger' : preferCancel ? 'secondary' : 'primary'}
             onClick={onConfirm}
             loading={busy}
             disabled={blocked || confirmDisabled}

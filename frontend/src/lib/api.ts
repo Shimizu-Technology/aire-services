@@ -2110,10 +2110,10 @@ export const api = {
     }),
 
   lockKiosk: (kiosk_access_token: string, pin: string) =>
-    fetchApi<void>('/api/v1/aire/kiosk/lock', { method: 'POST', body: JSON.stringify({ kiosk_access_token, pin }) }),
+    fetchApi<void>('/api/v1/aire/kiosk/lock', { method: 'POST', body: JSON.stringify({ kiosk_access_token, pin }) }, false),
 
   revokeKioskSession: (kiosk_access_token: string) =>
-    fetchApi<void>('/api/v1/aire/kiosk/revoke', { method: 'POST', body: JSON.stringify({ kiosk_access_token }) }),
+    fetchApi<void>('/api/v1/aire/kiosk/revoke', { method: 'POST', keepalive: true, body: JSON.stringify({ kiosk_access_token }) }, false),
 
   lockAllKiosks: () =>
     fetchApi<{ revoked_count: number }>('/api/v1/admin/kiosk_session/lock_all', { method: 'POST' }),

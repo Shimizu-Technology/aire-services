@@ -1,4 +1,4 @@
-import { clearKioskSession, readKioskSession, storeKioskSession, type StoredKioskAccessSession } from '../../lib/kioskSession'
+import { beginKioskExit, clearKioskSession, readKioskSession, readPendingKioskExit, storeKioskSession, subscribeKioskStorage, type StoredKioskAccessSession } from '../../lib/kioskSession'
 import { clockTime, needsClockOutConfirm, workedMilliseconds, stoppedAt } from '../../lib/myTime'
 import { guamDate } from '../../lib/timecards'
 import { formatElapsed } from '../../lib/formatElapsed'
@@ -9,7 +9,8 @@ import { ClockActions } from '../../components/clock/ClockActions'
 import { WorkChips } from '../../components/clock/WorkChips'
 import PayrollCutoffNotice from '../../components/time-tracking/PayrollCutoffNotice'
 import type { PayrollCutoffResponse } from '../../lib/api'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useKioskSignOut } from '../../components/auth/useKioskSignOut'
 import { SignInButton, useClerk } from '@clerk/clerk-react'
 import { api, type AireKioskActionResponse, type AireKioskEmployee, type ClockStatus, type TimeCategory } from '../../lib/api'
 import { useAuthContext } from '../../contexts/AuthContext'
@@ -25,6 +26,30 @@ const IDLE_RESET_MS = 30_000
 const SUCCESS_RESET_MS = 8_000
 const SESSION_LIMIT_MS = 5 * 60_000
 const WARNING_MS = 10_000
+const REQUEST_LIMIT_MS = 20_000
+
+// A request that never answers must not leave the shared tablet stuck on a busy dialog.
+function withinLimit<T>(request: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The request took too long')), REQUEST_LIMIT_MS)
+  })
+  return Promise.race([request, limit]).finally(() => clearTimeout(timer))
+}
+async function revokeUnusedDevice(session: StoredKioskAccessSession) {
+  if (Date.parse(session.expiresAt) <= Date.now()) return
+  try {
+    const result = await withinLimit(api.revokeKioskSession(session.token))
+    if (!result.error) return
+  } catch {
+    // A lost response is safe to retry because revocation is idempotent.
+  }
+  // Keep the unused token in memory only. The server enforces its expiry.
+  setTimeout(() => void revokeUnusedDevice(session), 30_000)
+}
+
+const activeDeviceToken = () => readKioskSession()?.token ?? null
+
 function formatActionLabel(action: KioskAction) {
   switch (action) {
     case 'clock_in':
@@ -67,11 +92,13 @@ export default function AireKiosk() {
 }
 
 function ClerkKiosk() {
-  const { signOut } = useClerk()
-  return <Kiosk signOut={signOut} />
+  const clerk = useClerk()
+  const token = useSyncExternalStore(subscribeKioskStorage, activeDeviceToken)
+  const { canRetry, retry } = useKioskSignOut(!!token)
+  return <Kiosk signOut={() => { if (clerk.loaded) void clerk.signOut(() => undefined) }} retrySignOut={canRetry ? retry : undefined} />
 }
 
-function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Promise<unknown> }) {
+function Kiosk({ signOut, retrySignOut }: { signOut: () => void; retrySignOut?: () => void }) {
   const [managerPin, setManagerPin] = useState('')
   const [lockError, setLockError] = useState('')
   const [earlier, setEarlier] = useState(false)
@@ -85,7 +112,11 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null)
   const [status, setStatus] = useState<ClockStatus | null>(null)
   const [loading, setLoading] = useState(false)
+  const [confirmUnlock, setConfirmUnlock] = useState(false)
+  const [unlockError, setUnlockError] = useState('')
+  const [locking, setLocking] = useState(false)
   const [confirmLock, setConfirmLock] = useState(false)
+  const exitRequestedFor = useRef<string | null>(null)
   const [confirmSwitch, setConfirmSwitch] = useState(false)
   const [idleWarning, setIdleWarning] = useState<number | null>(null)
   const [confirmClockOut, setConfirmClockOut] = useState(false)
@@ -101,37 +132,18 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   // "Pay stub requests at the kiosk" in Settings; off until an owner or admin turns it on.
   const [payStubRequestsEnabled, setPayStubRequestsEnabled] = useState(false)
   const [kioskAccessSession, setKioskAccessSession] = useState<StoredKioskAccessSession | null>(readKioskSession)
-  useEffect(() => {
-    const sync = () => setKioskAccessSession(readKioskSession())
-    window.addEventListener('storage', sync)
-    return () => window.removeEventListener('storage', sync)
-  }, [])
-  const [signOutProblem, setSignOutProblem] = useState(false)
-  const signedOutStoredSession = useRef(false)
-  const revokeAfterSignOutFailure = useCallback(async (session: StoredKioskAccessSession) => {
-    setSignOutProblem(true)
-    const revoked = await api.revokeKioskSession(session.token)
-    if (revoked.error) {
-      // Keep the device reference and restrict this browser until either the
-      // provider signs out or the server confirms that it has been revoked.
-      try { await signOut({ redirectUrl: '/kiosk' }) } catch {
-        setKioskAccessSession(session)
-        setError('Sign-out failed. Retry sign-out before using this shared tablet.')
-        return
-      }
-    } else {
-      clearKioskSession()
-      setKioskAccessSession(null)
+  const unlockGeneration = useRef(0)
+  useLayoutEffect(() => {
+    const abandonUnlock = () => {
+      unlockGeneration.current += 1
+      setUnlocking(false)
     }
-    setError('Sign-out failed. Sign out before using this shared tablet.')
-  }, [signOut])
-  useEffect(() => {
-    if (!isClerkEnabled || !isSignedIn || !kioskAccessSession || signedOutStoredSession.current) return
-    signedOutStoredSession.current = true
-    void signOut({ redirectUrl: '/kiosk' }).catch(async () => {
-      await revokeAfterSignOutFailure(kioskAccessSession)
-    })
-  }, [isClerkEnabled, isSignedIn, kioskAccessSession, signOut, revokeAfterSignOutFailure])
+    window.addEventListener('pagehide', abandonUnlock)
+    return () => {
+      unlockGeneration.current += 1
+      window.removeEventListener('pagehide', abandonUnlock)
+    }
+  }, [])
   const verifiedPinRef = useRef('')
   const sessionGeneration = useRef(0)
   const warningRequestRef = useRef(0)
@@ -159,7 +171,6 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     setConfirmClockOut(false)
     setEarlier(false)
     setStopTime('')
-    setConfirmLock(false)
     setConfirmSwitch(false)
     setIdleWarning(null)
     sessionGeneration.current += 1
@@ -180,16 +191,36 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     setPayStubRequestsEnabled(false)
   }, [])
 
+  useEffect(() => subscribeKioskStorage(() => {
+    const session = readKioskSession()
+    if (session?.token === kioskAccessSession?.token) return
+    if (kioskAccessSession) {
+      setConfirmLock(false)
+      setManagerPin('')
+      setLocking(false)
+      clearSession()
+    }
+    setKioskAccessSession(session)
+  }), [clearSession, kioskAccessSession])
+
   const lockDevice = useCallback((action?: KioskAction | null, uncertain = false) => {
-    clearKioskSession()
+    if (!kioskAccessSession) return
+    // The clock ended while the manager who turned it on is still signed in here,
+    // or after a supervisor asked to exit: finish sign-out before staff pages open.
+    if (isSignedIn || exitRequestedFor.current === kioskAccessSession.token) {
+      beginKioskExit(kioskAccessSession.token)
+      return
+    }
+    if (!clearKioskSession(kioskAccessSession.token)) return
     setKioskAccessSession(null)
+    setConfirmLock(false)
     clearSession()
     setError(uncertain
       ? 'This kiosk was locked by an admin. We could not confirm whether your action was saved. Ask a manager to check your time before trying again.'
       : action
       ? `This kiosk was locked by an admin. Your ${action === 'clock_in' ? 'clock-in' : action === 'clock_out' ? 'clock-out' : 'change'} wasn't saved.`
       : 'This kiosk was locked by an admin. Ask a manager to unlock it.')
-  }, [clearSession])
+  }, [clearSession, isSignedIn, kioskAccessSession])
   const sessionRefused = (result: { code?: string }) => result.code === 'kiosk_device_revoked'
   const endEmployeeSession = () => { clearSession(); setError('Please enter your PIN again.') }
   const employeeRefused = (result: { code?: string }) => result.code === 'kiosk_employee_session_refused'
@@ -198,11 +229,16 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   const clearExpiredKioskAccessSession = useCallback(() => {
     if (!kioskAccessSession) return
     if (new Date(kioskAccessSession.expiresAt).getTime() > Date.now()) return
+    if (isSignedIn || exitRequestedFor.current === kioskAccessSession.token) {
+      beginKioskExit(kioskAccessSession.token)
+      return
+    }
 
-    clearKioskSession()
+    if (!clearKioskSession(kioskAccessSession.token)) return
     setKioskAccessSession(null)
+    setConfirmLock(false)
     clearSession()
-  }, [clearSession, kioskAccessSession])
+  }, [clearSession, isSignedIn, kioskAccessSession])
 
   // Only deliberate session controls call this. A backdrop tap cannot renew identity.
   const bumpIdleTimer = useCallback(() => {
@@ -487,6 +523,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
   }
 
   const handleUnlock = async () => {
+    if (unlocking || readKioskSession() || readPendingKioskExit()) return
     if (!canUnlockKiosk) {
       setError('A manager or admin account is required to unlock this kiosk.')
       return
@@ -498,47 +535,86 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     }
 
     setUnlocking(true)
+    setUnlockError('')
     setError(null)
 
-    const result = await api.createAdminKioskSession()
-    if (result.error || !result.data) {
-      setError(result.error || 'Failed to unlock the kiosk.')
-      setUnlocking(false)
+    const generation = unlockGeneration.current
+    const request = api.createAdminKioskSession().then(result => ({
+      ...result,
+      session: result.data && {
+        token: result.data.kiosk_access_token,
+        expiresAt: result.data.expires_at,
+        unlockedBy: result.data.unlocked_by.full_name,
+      },
+    }))
+    let result: Awaited<typeof request>
+    try {
+      result = await withinLimit(request)
+    } catch {
+      // If the server answers after we stopped waiting, turn off the unused clock.
+      void request.then(late => { if (late.session) void revokeUnusedDevice(late.session) }, () => undefined)
+      if (generation === unlockGeneration.current) {
+        setUnlockError('Check your internet connection, then try again.')
+        setUnlocking(false)
+      }
       return
     }
+    const abandoned = generation !== unlockGeneration.current || readPendingKioskExit() || readKioskSession()
+    if (result.session && abandoned) void revokeUnusedDevice(result.session)
+    if (generation !== unlockGeneration.current) return
 
-    const session: StoredKioskAccessSession = {
-      token: result.data.kiosk_access_token,
-      expiresAt: result.data.expires_at,
-      unlockedBy: result.data.unlocked_by.full_name,
-    }
-    storeKioskSession(session)
-    try {
-      await signOut({ redirectUrl: '/kiosk' })
-      setKioskAccessSession(session)
-    } catch {
-      await revokeAfterSignOutFailure(session)
-    }
     setUnlocking(false)
+    if (result.error || !result.session) {
+      setUnlockError(result.status
+        ? result.error || 'Could not turn on the time clock. Try again.'
+        : 'Check your internet connection, then try again.')
+      return
+    }
+    setConfirmUnlock(false)
+    if (!abandoned) storeKioskSession(result.session)
   }
 
   const handleLock = async () => {
-    if (isClerkEnabled && !/^\d{4,8}$/.test(managerPin)) return
+    if (locking || (isClerkEnabled && (!kioskAccessToken || !/^\d{4,8}$/.test(managerPin)))) return
     setLockError('')
-    if (isClerkEnabled) {
-      try {
-        const result = await api.lockKiosk(kioskAccessToken || '', managerPin)
-        if (result.error && !sessionRefused(result)) { setLockError(/locked for now|try again after/i.test(result.error) ? result.error : result.status === 403 || result.status === 422 ? "That isn't a manager PIN" : 'Could not lock the kiosk. Check the connection and try again.'); return }
-        if (sessionRefused(result)) setError('Kiosk session expired or was locked. Ask a manager to unlock it.')
-      } catch { setLockError('Could not lock the kiosk. Check the connection and try again.'); return }
+    if (!isClerkEnabled) {
+      setManagerPin('')
+      setConfirmLock(false)
+      clearSession()
+      return
     }
-    setManagerPin('')
-    setConfirmLock(false)
-    if (typeof window !== 'undefined') {
-      clearKioskSession()
+
+    setLocking(true)
+    exitRequestedFor.current = kioskAccessToken
+    const connectionError = 'Could not turn off the time clock. Check your internet connection, then try again.'
+    try {
+      const token = kioskAccessToken || ''
+      const request = api.lockKiosk(token, managerPin)
+      // An answer that arrives after we stopped waiting still turned this clock off.
+      void request.then(late => { if (late.status === 204) beginKioskExit(token) }, () => undefined)
+      const result = await withinLimit(request)
+      if (result.status !== 204 && !sessionRefused(result)) {
+        if (result.status) exitRequestedFor.current = null
+        if (result.status === 429) {
+          setLockError('Too many PIN tries. Wait 5 minutes, then try again.')
+        } else if (result.error && /locked for now|try again after/i.test(result.error)) {
+          setLockError(result.error)
+        } else if (result.status === 403 || result.status === 422) {
+          setLockError('Enter a supervisor or manager PIN and try again.')
+          setManagerPin('')
+        } else {
+          setLockError(connectionError)
+        }
+        setLocking(false)
+        return
+      }
+    } catch {
+      setLockError(connectionError)
+      setLocking(false)
+      return
     }
-    setKioskAccessSession(null)
-    clearSession()
+
+    if (kioskAccessToken) beginKioskExit(kioskAccessToken)
   }
 
   const canClockIn = !!employee && !status?.clocked_in && status?.can_clock_in !== false && categories.length > 0 && selectedCategoryId !== null
@@ -575,7 +651,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 [&>button:last-child:nth-child(odd)]:col-span-full">
               {canUnlockKiosk ? (
                 <button
-                  onClick={handleUnlock}
+                  onClick={() => { setUnlockError(''); setConfirmUnlock(true) }}
                   disabled={unlocking || (isClerkEnabled && !isSignedIn)}
                   className={`min-h-11 whitespace-normal text-balance max-w-full rounded-control px-4 py-2 text-sm font-semibold transition ${
                     unlocking || (isClerkEnabled && !isSignedIn)
@@ -609,7 +685,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               {!isClerkEnabled ? (
-                <button className="min-h-11 px-4 py-2" onClick={() => void signOut({ redirectUrl: '/kiosk' })}>Sign out</button>
+                <button className="min-h-11 px-4 py-2" onClick={signOut}>Sign out</button>
               ) : !isSignedIn ? (
                 <SignInButton mode="modal" forceRedirectUrl="/kiosk" fallbackRedirectUrl="/kiosk">
                   <button className="min-h-11 whitespace-normal text-balance max-w-full rounded-control bg-cyan-400 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-cyan-300">
@@ -621,7 +697,7 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
                   <div className="rounded-control border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
                     You are signed in, but only managers and admins can open this kiosk. Ask one to unlock it, or sign out and use a manager or admin account.
                   </div>
-                  <button className="min-h-11 px-4 py-2" onClick={() => void signOut({ redirectUrl: '/kiosk' })}>Sign out</button>
+                  <button className="min-h-11 px-4 py-2" onClick={signOut}>Sign out</button>
                 </>
               )}
 
@@ -632,23 +708,30 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
     )
   }
 
-  if (signOutProblem && isSignedIn) {
-    return <main className="min-h-screen break-words bg-slate-950 p-6 text-white">
-      <h1 className="text-xl font-semibold">Sign out before using this shared tablet</h1>
-      <p role="alert" className="mt-4">{error}</p>
-      <button className="mt-4 min-h-11 rounded border px-4" onClick={() => {
-        void signOut({ redirectUrl: '/kiosk' }).catch(() => setError('Sign-out is still unavailable. Try again.'))
-      }}>Retry sign-out</button>
-    </main>
-  }
-
   return (
     <main className="min-h-screen break-words bg-slate-950 text-slate-100 [-webkit-tap-highlight-color:transparent]">
       {kioskUnlocked && <div className="mx-auto max-w-6xl px-4 pt-4 md:px-6">
         <PayrollCutoffNotice key={employee?.id ?? 'shared'} kiosk={{ accessToken: kioskAccessToken || '', employeeToken: kioskToken || '', sessionKey: String(employee?.id ?? 'shared'), notice: cutoffNotice, onSessionRefused: (device) => { if (!inFlight.current) { if (device) lockDevice(); else endEmployeeSession() } } }} />
       </div>}
-      {kioskUnlocked && <div className="flex justify-end px-4"><button className="min-h-11 px-3 text-sm text-slate-400 underline" onClick={() => { setManagerPin(''); setLockError(''); setConfirmLock(true) }}>Supervisor</button></div>}
-      {/* Staff share this device while it's unlocked; keep them on the kiosk. */}
+      {kioskUnlocked && <div className="mx-auto max-w-6xl px-4 md:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl border border-slate-800 bg-slate-900 px-4 py-3">
+          <p className="text-sm text-slate-200">
+            This device only opens the shared time clock. A supervisor can turn it off with their PIN.
+          </p>
+          {retrySignOut && (
+            <button type="button" className="min-h-11 rounded-control border border-slate-500 px-3 py-2 text-sm font-semibold hover:border-cyan-300" onClick={retrySignOut}>
+              Retry sign-out
+            </button>
+          )}
+          <button
+            type="button"
+            className="min-h-11 rounded-control border border-slate-500 px-3 py-2 text-sm font-semibold text-slate-100 hover:border-cyan-300 hover:bg-slate-800"
+            onClick={() => { setManagerPin(''); setLockError(''); setConfirmLock(true) }}
+          >
+            Turn off time clock on this device
+          </button>
+        </div>
+      </div>}
 
       <div className={`mx-auto grid w-full gap-8 px-4 pb-8 pt-4 md:px-6 ${employee ? 'max-w-2xl' : 'max-w-6xl md:grid-cols-[1.15fr_1fr]'}`}>
         <section className={`min-w-0 order-2 md:order-1 rounded-3xl border border-slate-800 bg-slate-900/60 p-5 md:p-8 ${employee && !requestingStub ? 'pb-52 lg:pb-8' : ''}`}>
@@ -835,13 +918,42 @@ function Kiosk({ signOut }: { signOut: (options: { redirectUrl: string }) => Pro
         title={`Switch work to ${selectedCategory?.name}?`} confirmLabel="Switch work"
         confirmDisabled={!!actionLoading || loading || actionsCooling}
         onConfirm={() => void runAction('switch_category', true)} />
-      <ConfirmDialog open={confirmLock} onCancel={() => setConfirmLock(false)}
-        title="Lock the kiosk?" description="Staff can't clock in until a manager unlocks it."
-        confirmLabel="Lock kiosk" confirmDisabled={isClerkEnabled && !/^\d{4,8}$/.test(managerPin)} tone="danger" onConfirm={() => void handleLock()} details={
-        <div><label className="block">Manager PIN
-          <input aria-label="Manager PIN" type="password" inputMode="numeric" autoComplete="off" maxLength={8} value={managerPin} onChange={e => { setManagerPin(e.target.value.replace(/\D/g, '')); setLockError('') }} className="mt-2 min-h-11 w-full rounded border p-3" />
-        </label>{lockError && <p role="alert" className="mt-3 text-red-700">{lockError}</p>}</div>
-      } />
+      <ConfirmDialog
+        open={confirmUnlock && !kioskUnlocked}
+        onCancel={() => setConfirmUnlock(false)}
+        title="Turn on the time clock on this device?"
+        description="This turns this phone or tablet into the shared time clock and signs you out here. While it’s on, only the time clock will open. A supervisor can turn it off with their PIN."
+        details={<>
+          <p className="font-medium text-ink sm:hidden">This is usually for the shared tablet. On your own phone, choose Not now.</p>
+          {unlockError && <p role="alert" className="text-danger">{unlockError}</p>}
+        </>}
+        cancelLabel="Not now"
+        confirmLabel="Turn on time clock"
+        preferCancel
+        busy={unlocking}
+        onConfirm={() => void handleUnlock()}
+      />
+      <ConfirmDialog
+        open={confirmLock && kioskUnlocked}
+        onCancel={() => { setManagerPin(''); setConfirmLock(false) }}
+        title="Turn off the time clock on this device?"
+        description={isClerkEnabled
+          ? 'Enter a supervisor or manager PIN to return to the staff sign-in page. Staff can use this device to clock in again after a supervisor turns the time clock back on.'
+          : 'Staff sign-in is off in local development, so this only clears the current PIN. The time clock stays on.'}
+        confirmLabel="Turn off time clock"
+        confirmDisabled={isClerkEnabled && !/^\d{4,8}$/.test(managerPin)}
+        busy={locking}
+        tone="danger"
+        onConfirm={() => void handleLock()}
+        details={<div>
+          <label className="block">Supervisor PIN
+            <input type="password" inputMode="numeric" autoComplete="off" maxLength={8} value={managerPin} disabled={locking}
+              onChange={e => { setManagerPin(e.target.value.replace(/\D/g, '')); setLockError('') }}
+              className="mt-2 min-h-11 w-full rounded border p-3" />
+          </label>
+          {lockError && <p role="alert" className="mt-3 text-danger">{lockError}</p>}
+        </div>}
+      />
       </div>
       {idleWarning !== null && <div className="fixed inset-x-3 top-3 z-[calc(var(--z-dialog)+1)] rounded-2xl border border-amber-300 bg-slate-900 p-4 text-center text-lg text-white">
         <p role="status">Still there{employee ? `, ${employee.display_name}` : ''}? Tap I'm still here to keep going<span aria-hidden="true"> ({idleWarning})</span></p>
