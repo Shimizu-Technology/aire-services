@@ -1,11 +1,15 @@
 import '@testing-library/jest-dom'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { lockControl, period as openPeriod } from '../../test/fixtures/today'
 import { PayPeriodCard, type PayPeriodCardProps } from './PayPeriodCard'
 
 const NOW = new Date('2026-11-11T19:41:00+10:00')
+
+// Pay period names add the year once it isn't this year, so the clock is fixed.
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(NOW) })
+afterEach(() => { vi.useRealTimers() })
 
 function renderCard(props: Partial<PayPeriodCardProps> = {}) {
   const onRetryPeriod = vi.fn()
