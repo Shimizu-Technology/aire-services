@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { allItems } from '../../test/fixtures/today'
 import { ToastProvider } from '../ui'
 import { AttentionList } from './AttentionList'
@@ -14,6 +14,9 @@ function renderList(items = allItems, onChanged = vi.fn()) {
   return { onChanged }
 }
 
+// Pay period names add the year once it isn't this year, so the clock is fixed.
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-11T19:41:00+10:00')) })
+afterEach(() => { vi.useRealTimers() })
 beforeEach(() => { apiMock.resetPin.mockReset(); apiMock.person.mockResolvedValue({ data: { user: { admin_edit_version: 3 } } }) })
 
 describe('AttentionList', () => {

@@ -142,7 +142,7 @@ RSpec.describe "Api::V1::Admin::AuditLogs", type: :request do
 
     expect do
       get "/api/v1/admin/audit_logs/export",
-          params: { event_category: "users", from: "2026-01-01", to: "2026-12-31" },
+          params: { event_category: "users", from: Date.current - 30, to: Date.current + 1 },
           headers: auth_headers_for[admin]
     end.to change { AuditLog.where(action: "audit_history.exported").count }.by(1)
 
@@ -180,7 +180,7 @@ RSpec.describe "Api::V1::Admin::AuditLogs", type: :request do
     stub_const("Api::V1::Admin::AuditLogsController::EXPORT_ROW_LIMIT", 1)
 
     get "/api/v1/admin/audit_logs/export",
-        params: { from: "2026-01-01", to: "2026-12-31" },
+        params: { from: Date.current - 30, to: Date.current + 1 },
         headers: auth_headers_for[admin]
 
     expect(response).to have_http_status(:unprocessable_entity)
