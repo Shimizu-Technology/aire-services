@@ -351,6 +351,20 @@ describe('Users filters', () => {
       expect(screen.getByRole('button', { name: /^No hours in 60 days/, hidden: true })).toHaveAttribute('aria-pressed', 'false')
     })
 
+    it('shows as the Status in Filters, where Active goes back to the whole list', async () => {
+      render(<MemoryRouter initialEntries={['/admin/users?no_hours=1&status=terminated']}><Users /></MemoryRouter>)
+      expect(await chip()).toHaveAttribute('aria-pressed', 'true')
+      // An old Status in the address isn't counted: this list doesn't use it.
+      expect(screen.getByRole('button', { name: /^Filters/ })).toHaveTextContent(/^Filters$/)
+      const status = within(openFilters()).getByLabelText('Status')
+      expect(status).toHaveDisplayValue('No hours in 60 days')
+      fireEvent.change(status, { target: { value: 'active' } })
+      expect(rowFor('Ana Recent')).toBeInTheDocument()
+      expect(status).toHaveDisplayValue('Active')
+      fireEvent.change(status, { target: { value: 'no_hours' } })
+      expect(screen.getAllByRole('listitem')).toHaveLength(2)
+    })
+
     it('says so when there is no one to check', async () => {
       apiMock.getAdminUsers.mockResolvedValue({ data: { users: [makeUser({ id: 1, full_name: 'Ana Recent', last_day_worked_on: '2026-12-14', no_recent_hours: false })] } })
       render(<MemoryRouter initialEntries={['/admin/users?no_hours=1']}><Users /></MemoryRouter>)

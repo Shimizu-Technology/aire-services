@@ -59,7 +59,7 @@ export default function Users() {
     if (value) next.set(key, value)
     return next
   }, { replace: true })
-  const setStatusFilter = (value: string) => showOnly('status', value)
+  const setStatusFilter = (value: string) => value === 'no_hours' ? showOnly('no_hours', '1') : showOnly('status', value)
   const departmentFilter = (query.get('department') || 'all') as 'all' | 'unassigned' | ApprovalGroup
   const setDepartmentFilter = (value: string) => setFilter('department', value)
   const signInFilter = (['all', 'personal', 'kiosk'].includes(query.get('signin') || '') ? query.get('signin') : 'all') as 'all' | 'personal' | 'kiosk'
@@ -290,7 +290,7 @@ export default function Users() {
   }
 
   const activeCount = users.filter((user) => user.is_active).length
-  const activeFilterCount = [roleFilter !== 'all', statusFilter !== 'active', departmentFilter !== 'all', signInFilter !== 'all', myPayFilter !== 'all', publicTeamFilter !== 'all'].filter(Boolean).length
+  const activeFilterCount = [roleFilter !== 'all', !noRecentHours && statusFilter !== 'active', departmentFilter !== 'all', signInFilter !== 'all', myPayFilter !== 'all', publicTeamFilter !== 'all'].filter(Boolean).length
   const teamFilters = (
     <>
       <Field label="Department">
@@ -323,8 +323,9 @@ export default function Users() {
         </Field>
       )}
       <Field label="Status">
-        <Select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+        <Select value={noRecentHours ? 'no_hours' : statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
           <option value="active">Active</option>
+          <option value="no_hours">No hours in 60 days</option>
           <option value="pending">Hasn't signed in yet</option>
           <option value="inactive">Inactive</option>
           <option value="terminated">Ended</option>
