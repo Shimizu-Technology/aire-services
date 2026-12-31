@@ -12,7 +12,7 @@ import { formatDateTime } from '../../lib/dateUtils'
 import RolePicker from '../../components/team/RolePicker'
 import MyPaySwitch from '../../components/team/MyPaySwitch'
 import { TeamList } from '../../components/team/TeamList'
-import { Button, EmptyState, ErrorState, Field, FilterBar, PageHeader, Select } from '../../components/ui'
+import { Button, EmptyState, ErrorState, Field, FilterBar, FilterChip, PageHeader, Select } from '../../components/ui'
 import { Skeleton } from '../../components/ui/Skeleton'
 import { useMediaQuery } from '../../lib/useMediaQuery'
 import { isUserRole, ROLE_DETAILS, roleRequiresPersonalAccess, rolesAssignableToNewPerson, USER_ROLES, type UserRole } from '../../lib/roles'
@@ -50,7 +50,16 @@ export default function Users() {
   const roleFilter: 'all' | UserRole = isUserRole(query.get('role')) ? query.get('role') as UserRole : 'all'
   const setRoleFilter = (value: string) => setFilter('role', value)
   const statusFilter = (['all', 'active', 'pending', 'inactive', 'terminated'].includes(query.get('status') || '') ? query.get('status') : 'active') as 'all' | 'active' | 'pending' | 'inactive' | 'terminated'
-  const setStatusFilter = (value: string) => setFilter('status', value)
+  // "No hours in 60 days" is its own short list of active people, so it and Status replace each other.
+  const noRecentHours = query.get('no_hours') === '1'
+  const showOnly = (key: 'status' | 'no_hours', value: string | null) => setQuery((previous) => {
+    const next = new URLSearchParams(previous)
+    next.delete('status')
+    next.delete('no_hours')
+    if (value) next.set(key, value)
+    return next
+  }, { replace: true })
+  const setStatusFilter = (value: string) => showOnly('status', value)
   const departmentFilter = (query.get('department') || 'all') as 'all' | 'unassigned' | ApprovalGroup
   const setDepartmentFilter = (value: string) => setFilter('department', value)
   const signInFilter = (['all', 'personal', 'kiosk'].includes(query.get('signin') || '') ? query.get('signin') : 'all') as 'all' | 'personal' | 'kiosk'
@@ -207,6 +216,7 @@ export default function Users() {
     normalizedSearchTerm ||
     roleFilter !== 'all' ||
     statusFilter !== 'active' ||
+    noRecentHours ||
     departmentFilter !== 'all' ||
     signInFilter !== 'all' ||
     myPayFilter !== 'all' ||
@@ -261,19 +271,21 @@ export default function Users() {
     })
   }, [departmentFilter, myPayFilter, myPayForEveryone, normalizedSearchTerm, publicTeamFilter, roleFilter, signInFilter, users])
 
+  const noRecentHoursCount = matchingUsers.filter(user => user.no_recent_hours).length
   const filteredUsers = matchingUsers.filter(user => {
+    if (noRecentHours) return user.no_recent_hours
     if (statusFilter === 'active' && (!user.is_active || user.is_pending)) return false
     if (statusFilter === 'pending' && (!user.is_active || !user.is_pending)) return false
     if (statusFilter === 'inactive' && user.employment_status !== 'inactive') return false
     if (statusFilter === 'terminated' && user.employment_status !== 'terminated') return false
     return true
   })
-  const endedMatches = statusFilter === 'active' && normalizedSearchTerm
+  const endedMatches = !noRecentHours && statusFilter === 'active' && normalizedSearchTerm
     ? matchingUsers.filter(user => user.employment_status === 'terminated').length : 0
 
   const resetFilters = () => {
     const next = new URLSearchParams(query)
-    for (const key of ['search', 'role', 'status', 'department', 'signin', 'my_pay', 'public']) next.delete(key)
+    for (const key of ['search', 'role', 'status', 'no_hours', 'department', 'signin', 'my_pay', 'public']) next.delete(key)
     setQuery(next, { replace: true })
   }
 
@@ -496,14 +508,22 @@ export default function Users() {
             activeFilterCount={activeFilterCount}
             onClear={resetFilters}
             resultSummary={hasActiveFilters ? teamCountSummary(filteredUsers.length, users) : undefined}
-          />
-          {filteredUsers.length === 0 ? (
+          >
+            <FilterChip selected={noRecentHours} count={noRecentHoursCount} onClick={() => showOnly('no_hours', noRecentHours ? null : '1')}>No hours in 60 days</FilterChip>
+          </FilterBar>
+          {noRecentHours && filteredUsers.length > 0 && (
+            <p className="text-body-sm text-ink">These people may have stopped working. If someone has left, open them and choose End employment at the bottom of the page.</p>
+          )}
+          {filteredUsers.length === 0 && noRecentHours && activeFilterCount === 0 && !normalizedSearchTerm ? (
+            <EmptyState title="No one to check." description="Everyone active who uses the clock has hours in the last 60 days, or was added since then." action={<Button variant="secondary" onClick={() => showOnly('no_hours', null)}>Show the whole team</Button>} />
+          ) : filteredUsers.length === 0 ? (
             <EmptyState title={endedMatches ? 'No active match.' : 'No one matches.'} description={endedMatches ? `${endedMatches} ended ${endedMatches === 1 ? 'person matches' : 'people match'}.` : 'Try another name, or clear the filters.'} action={endedMatches ? <Button variant="secondary" onClick={() => { const next = new URLSearchParams(query); next.set('status', 'terminated'); setQuery(next) }}>Show ended</Button> : <Button variant="secondary" onClick={resetFilters}>Clear filters</Button>} />
           ) : (
             <TeamList
               users={filteredUsers}
               onTheClock={onTheClock}
               returnTo={`${location.pathname}${location.search}`}
+              opensOn={noRecentHours ? 'employment' : undefined}
               myPay={canManageMyPay && desktop ? renderMyPaySwitch : undefined}
             />
           )}

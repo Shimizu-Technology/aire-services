@@ -163,6 +163,12 @@ describe('old tab keys', () => {
     await waitFor(() => expect(address().searchParams.get('tab')).toBe(rewritten))
   })
 
+  it('says beside the status when the person last worked', async () => {
+    person = makeUser({ last_day_worked_on: '2026-08-03' })
+    open('/admin/users/7')
+    expect(await screen.findByRole('list', { name: 'Status' })).toHaveTextContent('Last day worked Aug 3, 2026')
+  })
+
   it('scrolls an old Activity link to Recent activity', async () => {
     const scrollIntoView = vi.fn()
     const original = HTMLElement.prototype.scrollIntoView

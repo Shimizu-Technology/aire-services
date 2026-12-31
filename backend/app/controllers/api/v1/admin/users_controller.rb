@@ -38,7 +38,7 @@ module Api
           @users = User
                    .with_attached_public_team_photo
                    .includes(:user_approval_groups, user_time_categories: :time_category)
-                   .order(created_at: :desc)
+                   .order(created_at: :desc, id: :desc)
 
           if params[:role].present?
             @users = @users.where(role: params[:role])
@@ -58,8 +58,9 @@ module Api
             @users = pending_scope.where(is_active: true)
           end
 
+          last_days = LastDayWorked.dates(@users)
           render json: {
-            users: @users.map { |user| serialize_user(user) }
+            users: @users.map { |user| serialize_user(user, last_days: last_days) }
           }
         end
 
@@ -477,7 +478,8 @@ module Api
           render json: { error: "Only an owner can change access for an owner or admin" }, status: :forbidden
         end
 
-        def serialize_user(user)
+        def serialize_user(user, last_days: LastDayWorked.dates([ user ]))
+          last_day = last_days[user.id]
           utcs = user.user_time_categories.includes(:time_category)
           {
             id: user.id,
@@ -512,6 +514,8 @@ module Api
             personal_access_enabled: user.personal_access_enabled,
             profile_source: user.profile_source,
             time_tracking_enabled: user.time_tracking_enabled,
+            last_day_worked_on: last_day&.iso8601,
+            no_recent_hours: LastDayWorked.no_recent_hours?(user, last_day),
             public_team_enabled: user.public_team_enabled,
             public_team_name: user.public_team_name,
             public_team_title: user.public_team_title,

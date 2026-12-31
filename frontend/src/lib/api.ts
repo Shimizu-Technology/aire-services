@@ -328,6 +328,10 @@ export interface AdminUser {
   personal_access_enabled: boolean;
   profile_source: 'clerk' | 'local';
   time_tracking_enabled: boolean;
+  /** The latest work date from the clock or typed-in hours, denied time left out; null with no hours. */
+  last_day_worked_on?: string | null;
+  /** Active, uses the clock, and no hours in 60 days (Guam dates). */
+  no_recent_hours?: boolean;
   public_team_enabled: boolean;
   public_team_name: string | null;
   public_team_title: string | null;

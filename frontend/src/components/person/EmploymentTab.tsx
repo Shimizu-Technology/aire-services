@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { api, type AdminUser } from '../../lib/api'
 import { peopleApi } from '../../lib/api/people'
-import { formatWorkDate } from '../../lib/dateUtils'
-import { Button, ConfirmDialog, Field, Input, Switch, UnsavedChangesBar, blockPathOrParams, useUnsavedChanges } from '../ui'
+import { formatDateOnly, formatWorkDate } from '../../lib/dateUtils'
+import { Button, ConfirmDialog, Field, Input, Sheet, Switch, UnsavedChangesBar, blockPathOrParams, useUnsavedChanges } from '../ui'
 import { EndEmploymentFlow } from './EndEmploymentFlow'
 import { personName } from './personFormat'
 import { dataOrThrow, useLoadable } from './useLoadable'
@@ -34,6 +34,7 @@ export function EmploymentTab({ user: incomingUser, onSaved }: { user: AdminUser
   const [removePhoto, setRemovePhoto] = useState(false)
   const [showWebsite, setShowWebsite] = useState(false)
   const [ending, setEnding] = useState(false)
+  const [justEnded, setJustEnded] = useState<AdminUser | null>(null)
   const [reactivating, setReactivating] = useState(false)
   const [restoring, setRestoring] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -107,7 +108,21 @@ export function EmploymentTab({ user: incomingUser, onSaved }: { user: AdminUser
     <EditError error={edit.error} conflict={edit.conflict} busy={edit.saving} onReload={() => void edit.reload()} />
     <UnsavedChangesBar {...unsaved.barProps} />{unsaved.guard}
     <WebsiteProfileSheet open={showWebsite} user={user} value={website} photo={photo} removePhoto={removePhoto} onChange={setWebsite} onPhoto={setPhoto} onRemovePhoto={setRemovePhoto} onClose={() => setShowWebsite(false)} />
-    {ending && <EndEmploymentFlow user={user} onClose={() => setEnding(false)} onEnded={accept} />}
+    {ending && <EndEmploymentFlow user={user} onClose={() => setEnding(false)} onEnded={next => { accept(next); setJustEnded(next) }} />}
+    <Sheet open={Boolean(justEnded)} title={`${personName(user)}'s employment ended`} onClose={() => setJustEnded(null)} footer={<Button onClick={() => setJustEnded(null)}>Done</Button>}>
+      <div className="space-y-4 text-body-sm">
+        <div><h3 className="font-semibold text-ink">What AIRE turned off</h3>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-ink-muted">
+            <li>Their sign-in, the kiosk and My Pay.</li>
+            <li>Any pay stub links and requests that were still open.</li>
+            <li>Leave that was waiting, or approved to start after {justEnded?.termination_effective_on ? formatDateOnly(justEnded.termination_effective_on, { month: 'short', day: 'numeric', year: 'numeric' }) : 'their last day'}.</li>
+            <li>Their profile on the website.</li>
+          </ul>
+          <p className="mt-2 text-ink-muted">Their hours and paychecks stay.</p></div>
+        <div className="rounded-control border border-amber-200 bg-amber-50 p-3 text-amber-950"><h3 className="font-semibold">Payroll is separate</h3>
+          <p className="mt-1">Cornerstone Payroll wasn't told. Let them know so the final pay and forms are right.</p></div>
+      </div>
+    </Sheet>
     <ConfirmDialog open={reactivating} title="Reactivate this person?" description="Restores the access saved when employment ended. If no saved setup exists, keeps their current sign-in, time tracking and kiosk settings. Old PINs are revoked. Kiosk-only staff with kiosk access get a new PIN shown once; personal accounts choose a new PIN at sign-in. My Pay and website visibility stay as they are; revoked pay stub links stay revoked." confirmLabel="Reactivate" busy={restoring} onConfirm={() => void reactivate()} onCancel={() => setReactivating(false)} />
   </div>
 }
