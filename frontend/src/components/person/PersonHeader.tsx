@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom'
 import { ChevronLeft, Send } from 'lucide-react'
 import type { AdminUser } from '../../lib/api'
 import { Avatar, Button, Menu, StatusPill, type MenuItem } from '../ui'
-import { employmentPill, headerLine, personName, signInLabel } from './personFormat'
+import { employmentPill, headerLine, lastDayWorked, personName, signInLabel } from './personFormat'
 
 interface PersonHeaderProps {
   user: AdminUser
@@ -20,6 +20,7 @@ export function PersonHeader({ user, myPayOn, backTo, backLabel, onSendStub, men
   const name = personName(user)
   const status = employmentPill(user)
   const line = headerLine(user)
+  const lastDay = lastDayWorked(user)
 
   return (
     <header className="space-y-3">
@@ -40,6 +41,7 @@ export function PersonHeader({ user, myPayOn, backTo, backLabel, onSendStub, men
               <li className="max-w-full"><StatusPill tone={status.tone} className="[&>span:last-child]:whitespace-normal!">{status.label}</StatusPill></li>
               {myPayOn && <li className="max-w-full"><StatusPill tone="info" className="[&>span:last-child]:whitespace-normal!">My Pay on</StatusPill></li>}
               <li className="max-w-full"><StatusPill tone="off" className="[&>span:last-child]:whitespace-normal!">{signInLabel(user)}</StatusPill></li>
+              {lastDay && <li className="max-w-full self-center text-body-sm text-ink-muted">{lastDay}</li>}
             </ul>
           </div>
         </div>

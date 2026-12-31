@@ -1,4 +1,5 @@
 import type { AdminUser } from '../../lib/api'
+import { formatDateOnly } from '../../lib/dateUtils'
 import { roleLabel } from '../../lib/roles'
 import type { StatusTone } from '../ui'
 
@@ -30,6 +31,12 @@ export function teamLine(user: AdminUser) {
 /** "Certified Flight Instructor · CFI · Employee" */
 export function headerLine(user: AdminUser) {
   return [user.staff_title?.trim(), departments(user), roleLabel(user.role)].filter(Boolean).join(' · ')
+}
+
+/** "Last day worked Dec 14, 2026" or "No hours yet"; nothing for someone who never used the clock and doesn't have to. */
+export function lastDayWorked(user: Pick<AdminUser, 'last_day_worked_on' | 'time_tracking_enabled'>): string | null {
+  if (user.last_day_worked_on) return `Last day worked ${formatDateOnly(user.last_day_worked_on, { month: 'short', day: 'numeric', year: 'numeric' })}`
+  return user.last_day_worked_on === null && user.time_tracking_enabled ? 'No hours yet' : null
 }
 
 export const signInLabel = (user: Pick<AdminUser, 'personal_access_enabled' | 'time_tracking_enabled'>) =>

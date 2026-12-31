@@ -308,6 +308,73 @@ describe('Users filters', () => {
     expect(screen.getByLabelText('Address')).toHaveTextContent('/admin/users/4')
   })
 
+  describe('No hours in 60 days', () => {
+    beforeEach(() => {
+      apiMock.getAdminUsers.mockResolvedValue({ data: { users: [
+        makeUser({ id: 1, full_name: 'Ana Recent', last_day_worked_on: '2026-12-14', no_recent_hours: false }),
+        makeUser({ id: 2, full_name: 'Ben Gone', last_day_worked_on: '2026-08-03', no_recent_hours: true }),
+        makeUser({ id: 3, full_name: 'Cy Never', is_pending: true, last_day_worked_on: null, no_recent_hours: true, role: 'manager' }),
+        makeUser({ id: 4, full_name: 'Di Ended', is_active: false, employment_status: 'terminated', last_day_worked_on: '2026-07-01', no_recent_hours: false }),
+      ] } })
+    })
+    const chip = () => screen.findByRole('button', { name: /^No hours in 60 days/ })
+
+    it('counts the people, lists only them, says what to do and opens Employment', async () => {
+      render(<MemoryRouter initialEntries={['/admin/users']}><Users /></MemoryRouter>)
+      expect(await chip()).toHaveTextContent('No hours in 60 days2')
+      expect(await chip()).toHaveAttribute('aria-pressed', 'false')
+      expect(screen.queryByText(/may have stopped working/)).not.toBeInTheDocument()
+      expect(rowFor('Ana Recent')).toHaveTextContent('Last day worked Dec 14, 2026')
+
+      fireEvent.click(await chip())
+      expect(await chip()).toHaveAttribute('aria-pressed', 'true')
+      expect(screen.getAllByRole('listitem')).toHaveLength(2)
+      expect(rowFor('Ben Gone')).toHaveTextContent('Last day worked Aug 3, 2026')
+      // Someone who never signed in is here too, though the Active list leaves them out.
+      expect(rowFor('Cy Never')).toHaveTextContent('No hours yet')
+      expect(screen.getByText('These people may have stopped working. If someone has left, open them and choose End employment at the bottom of the page.')).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Ben Gone' })).toHaveAttribute('href', '/admin/users/2?tab=employment&return_to=%2Fadmin%2Fusers%3Fno_hours%3D1')
+
+      fireEvent.click(await chip())
+      expect(rowFor('Ana Recent')).toBeInTheDocument()
+    })
+
+    it('keeps its count true to the other filters, and gives way to Status', async () => {
+      render(<MemoryRouter initialEntries={['/admin/users?no_hours=1&role=manager']}><Users /></MemoryRouter>)
+      expect(await chip()).toHaveTextContent('No hours in 60 days1')
+      expect(screen.getAllByRole('listitem')).toHaveLength(1)
+      fireEvent.change(within(openFilters()).getByLabelText('Role'), { target: { value: 'all' } })
+      expect(screen.getAllByRole('listitem')).toHaveLength(2)
+      fireEvent.change(within(screen.getByRole('dialog', { name: 'Filters' })).getByLabelText('Status'), { target: { value: 'terminated' } })
+      expect(rowFor('Di Ended')).toBeInTheDocument()
+      expect(screen.getAllByRole('listitem')).toHaveLength(1)
+      expect(screen.getByRole('button', { name: /^No hours in 60 days/, hidden: true })).toHaveAttribute('aria-pressed', 'false')
+    })
+
+    it('shows as the Status in Filters, where Active goes back to the whole list', async () => {
+      render(<MemoryRouter initialEntries={['/admin/users?no_hours=1&status=terminated']}><Users /></MemoryRouter>)
+      expect(await chip()).toHaveAttribute('aria-pressed', 'true')
+      // An old Status in the address isn't counted: this list doesn't use it.
+      expect(screen.getByRole('button', { name: /^Filters/ })).toHaveTextContent(/^Filters$/)
+      const status = within(openFilters()).getByLabelText('Status')
+      expect(status).toHaveDisplayValue('No hours in 60 days')
+      fireEvent.change(status, { target: { value: 'active' } })
+      expect(rowFor('Ana Recent')).toBeInTheDocument()
+      expect(status).toHaveDisplayValue('Active')
+      fireEvent.change(status, { target: { value: 'no_hours' } })
+      expect(screen.getAllByRole('listitem')).toHaveLength(2)
+    })
+
+    it('says so when there is no one to check', async () => {
+      apiMock.getAdminUsers.mockResolvedValue({ data: { users: [makeUser({ id: 1, full_name: 'Ana Recent', last_day_worked_on: '2026-12-14', no_recent_hours: false })] } })
+      render(<MemoryRouter initialEntries={['/admin/users?no_hours=1']}><Users /></MemoryRouter>)
+      expect(await screen.findByText('No one to check.')).toBeInTheDocument()
+      expect(screen.queryByText(/may have stopped working/)).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Show the whole team' }))
+      expect(rowFor('Ana Recent')).toBeInTheDocument()
+    })
+  })
+
   it('creates a personal account without collecting a duplicate name', async () => {
     apiMock.inviteUser.mockResolvedValueOnce({ data: { user: makeUser({}), invitation_email_sent: null, kiosk_pin: null } })
     render(<MemoryRouter><Users /></MemoryRouter>)

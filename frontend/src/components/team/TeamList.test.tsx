@@ -57,6 +57,17 @@ describe('TeamList', () => {
     }
   })
 
+  it('says the last day worked, and nothing for someone who never uses the clock', () => {
+    renderList([
+      person(1, 'Ana Cruz', { last_day_worked_on: '2026-12-14' }),
+      person(2, 'Ben Cruz', { last_day_worked_on: null }),
+      person(3, 'Cy Cruz', { last_day_worked_on: null, time_tracking_enabled: false }),
+    ])
+    expect(rowFor('Ana Cruz')).toHaveTextContent('Last day worked Dec 14, 2026')
+    expect(rowFor('Ben Cruz')).toHaveTextContent('No hours yet')
+    expect(rowFor('Cy Cruz')).not.toHaveTextContent(/No hours|Last day/)
+  })
+
   it('opens the person from the row and leaves the switch to itself', () => {
     const onSwitch = vi.fn()
     renderList([person(4, 'Dana Cruz')], new Set(), (user) => <button type="button" role="switch" aria-checked="false" aria-label={`My Pay for ${user.full_name}`} onClick={onSwitch} />)
